@@ -1,0 +1,20 @@
+{
+  "name": "e3d-pilot",
+  "displayName": "E3D Pilot",
+  "version": "0.2.0",
+  "description": "Multi-model debate, peer critique, and consensus via the E3D Pilot MCP server.",
+  "logo": "assets/logo.jpg",
+  "suggestedPrompts": [
+    "Search the E3D Pilot gallery for existing debates on this topic",
+    "List available E3D Pilot expert lenses and model providers",
+    "Run an E3D Pilot multi-model debate to compare architectural tradeoffs"
+  ],
+  "author": {
+    "name": "spacepacket1",
+    "url": "https://pilot.e3d.ai"
+  },
+  "homepage": "https://pilot.e3d.ai",
+  "repository": "https://github.com/spacepacket1/e3d-pilot",
+  "license": "MIT",
+  "keywords": ["mcp", "multi-model", "debate", "consensus", "code-review", "decision-making"]
+}
