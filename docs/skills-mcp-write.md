@@ -9,15 +9,15 @@
 3. Billing: `PILOT_SKILLS_MCP=on` and `PILOT_SKILLS_MCP_WRITE=on`, and the account on `PILOT_SKILLS_ACCOUNTS`. With the write flag off billing's introspect never names the tools and the routes are unknown paths.
 4. The person: an API key needs the scopes `skills:read` and `skills:write`; an OAuth connection needs the person to tick the box "Let my assistant create and update my own skills in Pilot" on the consent page (unticked by default). A connection made before the flag, or with the box unticked, has no write tool until the person re-authorizes and ticks it.
 
-A connection sees a tool only when introspect SENT a `tools` list naming it and the operator list names it; otherwise the tool is absent from `tools/list` and a call is "unknown tool", exactly as for the read tools.
+A connection sees a write tool only when introspect SENT a `tools` list naming it AND the read pair (`e3d_list_skills`, `e3d_get_skill`) and the operator list names them all; otherwise the tool is absent from `tools/list` and a call is "unknown tool", exactly as for the read tools.
 
 ## What a call does
 
 - Identity is the connection's principal from introspect, never an argument. `principal`, `user`, `account` and any unknown argument are refused before billing is called.
-- `e3d_add_skill`: `skill_md` (a whole SKILL.md, at most 16384 bytes) or `name` + `description` + `text` (at most 8192 bytes), optional `version` (default 1.0.0). `e3d_create_skill_version`: `skill` (name or id) + `text` or `skill_md`, optional `description` and `version` (default: next patch). Larger text is refused before anything is sent.
-- `idempotency_key` is optional; the tool makes a fresh one per call and returns it. One transport failure is repeated once with the same key; a 4xx or a 429 is never repeated. A repeat of the same request under the same key returns "already saved" and writes nothing; a different request under a used key is `idempotency_conflict`.
+- `e3d_add_skill`: `skill_md` (a whole SKILL.md, at most 16384 bytes) or `name` + `description` + `text` (at most 8000 characters and 8192 bytes), optional `version` (default 1.0.0). `e3d_create_skill_version`: `skill` (name or id) + `text` or `skill_md`, optional `description` and `version` (default: next patch). Larger text (characters and bytes both counted), or a request over the cloud's 64 KiB once JSON-encoded, is refused before anything is sent as `skill_too_large`.
+- `idempotency_key` is optional. If the model omits it the tool derives one from a hash of the principal, the tool and the request fields and returns it: an identical request within 24 hours replays ("already saved", nothing new written), so a retry after a lost answer cannot save a second version, and any changed field is a new request. A model-supplied key is used as given. One transport failure is repeated once with the same key; a 4xx or a 429 is never repeated. A repeat of the same request under the same key returns "already saved" and writes nothing; a different request under a used key is `idempotency_conflict`.
 - Billing limits 30 saves per account per UTC hour (`rate_limited` with the seconds to the next hour).
-- The answer's message (name, version, hash, whether it was a replay) is built by the engine; billing's own text is not relayed. Skill text is never logged: logs carry the principal, a 12-hex digest of the name, version, hash and byte counts.
+- The answer's message (name, version, hash, whether it was a replay) is built by the engine; billing's own text is not relayed. Every refusal is rebuilt from the engine's own catalog texts (an unknown code is `internal_error`); a validation problem is reported as its field path plus a fixed text for its code, never billing's wording. Skill text is never logged: logs carry the principal, a 12-hex digest of the name, version, hash and byte counts.
 
 ## What the tools cannot do
 

@@ -117,7 +117,8 @@ const skillsHostedPermits = (conn, name) => SKILLS_HOSTED_ON && conn.hosted === 
 const SKILLS_WRITE = skillsWriteHostedFrom(process.env, { hostedOn: SKILLS_HOSTED.on });
 const SKILLS_WRITE_ON = SKILLS_WRITE.on && SKILLS_HOSTED_ON;
 const SKILLS_WRITE_NAMES = new Set(HOSTED_SKILLS_WRITE_TOOL_NAMES);
-const skillsWritePermits = (conn, name) => SKILLS_WRITE_ON && skillsHostedPermits(conn, name);
+// defence in depth: the write tools also need the read pair in the token's tools (billing grants write only together with read)
+const skillsWritePermits = (conn, name) => SKILLS_WRITE_ON && skillsHostedPermits(conn, name) && HOSTED_SKILLS_TOOL_NAMES.every((n) => skillsHostedPermits(conn, n));
 const agentCatalogue = AGENT_EXPERTS_ON ? loadExpertsCatalogue(BUILTIN_EXPERTS_DIR) : null;
 // e3d_list_skills / e3d_get_skill / e3d_validate_skill / e3d_export_skill (lib/mcp/skills-read.js, docs/skills ADR-0015): free, read-only, LOCAL skills only,
 // off unless E3D_MCP_SKILLS=1; never on the hosted HTTP server.
