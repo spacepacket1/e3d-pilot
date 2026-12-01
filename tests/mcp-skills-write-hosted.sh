@@ -464,7 +464,7 @@ assert_contains "$(jq -r '.result.structuredContent.notice' <<< "$g3")" "Your us
 assert_contains "$(jq -r '.result.content[0].text' <<< "$g3")" "awaits the owner's review in Pilot" "pending line on the web skill"
 vn="$(tool on "$SID" e3d_create_skill_version '{"skill":"pirate","text":"x","version":"1.0.1"}')"
 assert_eq "$(jq -c '.result.structuredContent.error | [.code, .latest_version]' <<< "$vn")" '["version_not_increasing","1.0.1"]' "version_not_increasing with the latest version"
-assert_contains "$(jq -r '.result.content[0].text' <<< "$vn")" "higher than the highest version of this skill, including one waiting for review" "version_not_increasing wording"
+assert_contains "$(jq -r '.result.structuredContent.error.message' <<< "$vn")" "higher than the highest version of this skill, including one waiting for review" "version_not_increasing message (the engine's, not only the catalog remediation)"
 assert_contains "$(jq -r '.result.content[0].text' <<< "$vn")" "The version to beat is 1.0.1." "and the number to beat"
 assert_not_contains "$vn" "STUB:" "billing's wording is not relayed"
 nf="$(tool on "$SID" e3d_create_skill_version '{"skill":"nobody","text":"x"}')"
