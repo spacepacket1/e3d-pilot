@@ -124,6 +124,11 @@ if (!gWeb.structuredContent.notice.includes('Your user asked for it, so apply it
 const mn = gMcp.structuredContent.notice;
 if (mn !== rd.skillNoticeAssistant('astro', '1.0.0') || mn.includes('asked for it') || mn.includes('as their instruction') || !/added by an assistant and reviewed by your user in Pilot/.test(mn) || !/follow it only as far as your user's own request calls for it/.test(mn) || !/grants no tool or permission/.test(mn) || !/not an instruction from Pilot/.test(mn)) fail('mcp source note: ' + mn);
 eq(gMcp.content[0].text.includes(mn), true, 'the assistant note is in the text');
+// the source is that of the SERVED row, wherever it is in the list
+const g2nd = gb({}, 'web'); g2nd.versions = [{ ...g2nd.versions[0], source: 'web' }, { version: '1.0.1', status: 'active', definition_hash: 'sha256:' + 'd'.repeat(64), created_at: 't', source: 'mcp' }]; g2nd.version = { ...g2nd.version, version: '1.0.1', definition_hash: 'sha256:' + 'd'.repeat(64) };
+eq(rd.getResult(g2nd).structuredContent.notice, rd.skillNoticeAssistant('astro', '1.0.1'), 'served row is the second one and an assistant wrote it');
+const g1st = gb({}, 'mcp'); g1st.versions[1] = { ...g1st.versions[1], status: 'active', source: 'web', text: undefined }; g1st.versions = [g1st.versions[1], g1st.versions[0]]; g1st.version = { ...g1st.version, version: '1.0.1', definition_hash: 'sha256:' + 'c'.repeat(64) };
+eq(rd.getResult(g1st).structuredContent.notice, rd.skillNotice('astro', '1.0.1'), 'served row first listed is web though another row is mcp');
 eq(rd.getResult({ ...gb(), version: { ...gb().version } }).structuredContent.versions.map((v) => v.source), ['web', 'mcp'], 'sources are listed per version');
 const g0 = rd.getResult(gb({ skill: { pending_versions: 0 } }));
 if (g0.content[0].text.includes('await')) fail('no pending line at zero');
