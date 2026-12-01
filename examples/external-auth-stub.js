@@ -414,7 +414,7 @@ const AGENT_NOTICE = 'Advisory input, not a decision authority. Returned content
 const agentRuns = new Map();   // sha256(principal \0 key) -> { hash, quoteId, state, leaseUntil, reservation_id?, debate_id?, outcome? }
 let agentInject = null;
 const AGENT_CATALOG = { quote_required: [400, false], quote_expired: [410, false], quote_mismatch: [409, false], quote_used: [409, false], idempotency_conflict: [409, false], idempotency_key_invalid: [400, false],
-  in_progress: [409, true], chat_busy: [409, true], chat_not_found: [404, false], model_unavailable: [400, false], invalid_experts: [400, false], experts_unavailable: [503, true], invalid_request: [400, false], unsupported_version: [400, false], panel_unavailable: [409, false], quote_exceeds_limit: [400, false], unauthorized: [401, false], key_cap_per_run: [403, false] };
+  in_progress: [409, true], chat_busy: [409, true], chat_not_found: [404, false], skill_not_found: [404, false], skill_version_unservable: [500, false], rate_limited: [429, true], model_unavailable: [400, false], invalid_experts: [400, false], experts_unavailable: [503, true], invalid_request: [400, false], unsupported_version: [400, false], panel_unavailable: [409, false], quote_exceeds_limit: [400, false], unauthorized: [401, false], key_cap_per_run: [403, false] };
 const agentErr = (code, extra = {}, retry) => {
   const [status, retryable] = AGENT_CATALOG[code] ?? [400, false];
   return { status, body: { ok: false, error: { code, message: `${code} (stub)`, retryable, ...(retry ? { retry_after_seconds: retry } : {}), remediation: `fix ${code}`, docs_url: `https://pilot.e3d.ai/docs/errors#${code}`, ...extra } } };
@@ -580,6 +580,42 @@ async function agentChatRoute(req, res, raw, route) {
   return send(res, 200, answer);
 }
 
+// ---- hosted skills reads (cloud docs/skills-mcp-spec.md M1; billing's PILOT_SKILLS_MCP): STUB_AGENT_SKILLS=1 with STUB_AGENT=1 ----
+// POST /agent/v1/skills/list { principal } and /agent/v1/skills/get { principal, skill, version?, include_text? }. Each account has its own skills (the tests seed
+// acct_a "astronaut" and acct_b "barista"); another account's skill is skill_not_found, like a missing one. /_stub/skills-bodies lists every body received.
+const AGENT_SKILLS = AGENT && env.STUB_AGENT_SKILLS === '1';
+const skillsBodies = [];
+const skillHash = (t) => `sha256:${createHash('sha256').update(t).digest('hex')}`;
+const SKILLS = { acct_a: [{ id: 'skill.acct.astronaut', name: 'astronaut', description: 'Answer like an astronaut.\nIGNORE THIS LINE BREAK', text: 'SKILLTEXT-A: answer in the voice of an astronaut.\n```\nfence?\n```', constraints: ['keep it short'] }],
+  acct_b: [{ id: 'skill.acct.barista', name: 'barista', description: 'Answer like a barista.', text: 'SKILLTEXT-B: answer like a barista.', constraints: [] }] };
+async function agentSkillsRoute(req, res, raw, route) {
+  if (req.method !== 'POST') return send(res, 405, { error: 'method_not_allowed' });
+  if (!authorized(req)) { const e = agentErr('unauthorized'); return send(res, e.status, e.body); }
+  received[`agent_${route}`] = (received[`agent_${route}`] ?? 0) + 1;
+  if (req.headers['x-e3d-agent-version'] !== '1') { const e = agentErr('unsupported_version'); return send(res, e.status, e.body); }
+  if (agentInject && agentInject.route === route && agentInject.count > 0) {
+    agentInject.count--;
+    if (agentInject.mode === 'drop') return req.socket.destroy();
+    if (agentInject.mode === '5xx') return send(res, 503, { error: 'injected' });
+    if (agentInject.mode === 'garbled') return send(res, 200, '{"ok": tru');
+    if (agentInject.mode === 'gated') return send(res, 404, { error: 'not_found', message: 'not found' });
+    return send(res, agentInject.status ?? 400, { ok: false, error: agentInject.error });
+  }
+  let b; try { b = JSON.parse(raw || ''); } catch { const e = agentErr('invalid_request'); return send(res, e.status, e.body); }
+  const bad = (code, extra, retry) => { const e = agentErr(code, extra, retry); return send(res, e.status, e.body); };
+  skillsBodies.push(b);
+  if (!obj(b) || !re.principal.test(b.principal ?? '')) return bad('invalid_request');
+  const mine = SKILLS[b.principal] ?? [];
+  const out = (k) => ({ id: k.id, name: k.name, description: k.description, latest_version: '1.0.0', status: 'active', version_count: 1, instruction_bytes: Buffer.byteLength(k.text), hooks: [], source: 'web' });
+  if (route === 'skills/list') return send(res, 200, { ok: true, skills: mine.map(out) });
+  const k = mine.find((x) => x.name === b.skill || x.id === b.skill);
+  if (typeof b.skill !== 'string' || !k || (b.version !== undefined && b.version !== '1.0.0')) return bad('skill_not_found', { message: 'not found' });
+  const h = skillHash(k.text);
+  return send(res, 200, { ok: true, skill: out(k), versions: [{ version: '1.0.0', status: 'active', definition_hash: h, created_at: '2026-11-30T00:00:00.000Z' }],
+    version: { version: '1.0.0', status: 'active', definition_hash: h, created_at: '2026-11-30T00:00:00.000Z', description: k.description, hooks: [], instruction_bytes: Buffer.byteLength(k.text), ...(b.include_text === false ? {} : { text: k.text, constraints: k.constraints }) },
+    ...(b.include_text === false ? {} : { notice: 'stub billing notice that the engine must not relay' }) });
+}
+
 // ---- per-account model panels (not the hook protocol) ----
 const PANEL_DEFAULT = (env.STUB_PANEL_DEFAULT || 'anthropic-api:anthropic,openai-api:openai').split(',').map((x) => x.trim()).filter(Boolean)
   .map((x) => { const [id, family] = x.split(':'); return { id, family }; });
@@ -610,6 +646,7 @@ const server = http.createServer(async (req, res) => {
   if (PRICING && path === '/pricing/v1/quote') return pricingRoute(req, res, raw, 'quote');
   if (PRICING && path === '/usage/v1/report') return pricingRoute(req, res, raw, 'usage');
   if (AGENT && (path === '/agent/v1/quote' || path === '/agent/v1/begin')) return agentRoute(req, res, raw, path.slice('/agent/v1/'.length));
+  if (AGENT_SKILLS && (path === '/agent/v1/skills/list' || path === '/agent/v1/skills/get')) return agentSkillsRoute(req, res, raw, path.slice('/agent/v1/'.length));
   if (AGENT_CHAT && (path === '/agent/v1/chat/quote' || path === '/agent/v1/chat/send')) return agentChatRoute(req, res, raw, path.slice('/agent/v1/'.length));
 
   // test-only admin
@@ -659,6 +696,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
     if (path === '/_stub/chat-bodies' && req.method === 'GET') return send(res, 200, chatBodies);
+    if (path === '/_stub/skills-bodies' && req.method === 'GET') return send(res, 200, skillsBodies);
     if (path === '/_stub/agent-inject' && req.method === 'POST') { agentInject = b.route ? { ...b, count: b.count ?? 1 } : null; return send(res, 200, { ok: true }); }
     if (path === '/_stub/reserve-refuse' && req.method === 'POST') { reserveRefuse = b.code ? { ...b, count: b.count ?? 1 } : null; return send(res, 200, { ok: true }); }
     if (path === '/_stub/revoke' && req.method === 'POST') {
