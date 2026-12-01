@@ -105,11 +105,11 @@ const CHAT_TOOL_ON = CHAT_TOOL.on && AGENT_ON;
 const CHAT_TOOL_NAMES = new Set(['e3d_chat_quote', 'e3d_chat']);
 // E3D_MCP_SKILLS_HOSTED=1 (cloud docs/skills-mcp-spec.md, phase M1): the hosted e3d_list_skills and e3d_get_skill, free reads of the connection's own account's skills through
 // billing's PILOT_SKILLS_MCP routes. Hosted agent contract only (HTTP), so never together with the local stdio tools of the same names (E3D_MCP_SKILLS refuses HTTP).
-// Offered to a connection ONLY when introspect's `tools` names them (the operator lists them in E3D_MCP_HTTP_TOOLS; a key's or token's scope can only narrow that).
+// Offered to a connection ONLY when introspect actually SENT a `tools` list (conn.toolsSupplied; with none the listener falls back to the operator list) that names them (the operator lists them in E3D_MCP_HTTP_TOOLS; a key's or token's scope can only narrow that).
 const SKILLS_HOSTED = skillsHostedFrom(process.env);
 const SKILLS_HOSTED_ON = SKILLS_HOSTED.on && AGENT_ON;
 const SKILLS_HOSTED_NAMES = new Set(HOSTED_SKILLS_TOOL_NAMES);
-const skillsHostedPermits = (conn, name) => SKILLS_HOSTED_ON && conn.hosted === true && conn.allowed instanceof Set && conn.allowed.has(name);
+const skillsHostedPermits = (conn, name) => SKILLS_HOSTED_ON && conn.hosted === true && conn.toolsSupplied === true && conn.allowed instanceof Set && conn.allowed.has(name);
 const agentCatalogue = AGENT_EXPERTS_ON ? loadExpertsCatalogue(BUILTIN_EXPERTS_DIR) : null;
 // e3d_list_skills / e3d_get_skill / e3d_validate_skill / e3d_export_skill (lib/mcp/skills-read.js, docs/skills ADR-0015): free, read-only, LOCAL skills only,
 // off unless E3D_MCP_SKILLS=1; never on the hosted HTTP server.

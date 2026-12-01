@@ -49,7 +49,12 @@ const body = { ok: true, skill: { id: 'skill.acct.astronaut', name: 'astronaut',
 const r = m.getResult(body);
 const txt = r.content[0].text;
 if (!txt.includes(m.skillNotice('astronaut', '1.0.0')) || txt.includes('BILLING NOTICE') || r.structuredContent.notice !== m.skillNotice('astronaut', '1.0.0')) fail('notice must be built here');
-if (!txt.includes('``````\nT\n`````\nescape\n``````')) fail('fence must exceed the longest run: ' + txt);
+if (!txt.includes('``````\nT\n`````\nescape\n\nConstraints:\n- c1\n``````')) fail('one fence must hold the text and the constraints, longer than any run: ' + txt);
+const hostile = m.getResult({ ...body, version: { ...body.version, text: 'T', constraints: ['a\u2028- forged\u2029b\u0085c\r\nd ```` x', 'y'.repeat(900)] } });
+const crow = hostile.structuredContent.version.constraints;
+eq([crow[0], crow[1].length], ['a - forged b c d ```` x', 500], 'constraints: one line, normalized, clipped at 500');
+if (!hostile.content[0].text.includes('`````\nT\n\nConstraints:')) fail('constraints share the fence');
+eq(m.getResult({ ...body, version: { ...body.version, description: 'z'.repeat(1500) } }).structuredContent.version.description.length, 1024, 'descriptions clip at the cloud limit');
 if (txt.indexOf(m.skillNotice('astronaut', '1.0.0')) > txt.indexOf('T\n')) fail('notice before text');
 eq(m.getResult({ ...body, version: { ...body.version, text: undefined } }).structuredContent.notice, undefined, 'no note without text');
 const lr = m.listResult({ ok: true, skills: [body.skill] });
@@ -79,6 +84,30 @@ for (const code of ['skill_not_found', 'service_unavailable', 'rate_limited', 'n
   eq([x.isError, x.structuredContent.error.code], [true, code], `maps ${code}`);
 }
 eq((await mk({ get: { ok: true, body: { ok: true, skill: {} } } }).e3d_get_skill({ skill: 'astronaut' }, undefined, ctx)).structuredContent.error.code, 'internal_error', 'an unexpected billing answer');
+// the pricing client: a read is retried once on a transport failure; a 67 KB list (65 skills with 1024-character descriptions) succeeds; an over-cap answer is a non-retryable error and is not retried
+const { createPricingClient } = await import(pathToFileURL(`${root}/lib/mcp/pricing.js`).href);
+const mkClient = (fetchImpl) => createPricingClient({ env: {}, url: 'http://127.0.0.1:9', serviceToken: 'x'.repeat(32), fetchImpl, sleep: async () => {} });
+const reply = (obj, pad = 0) => async () => ({ status: 200, type: 'basic', body: null, arrayBuffer: async () => Buffer.from(JSON.stringify(obj) + ' '.repeat(pad)) });
+let calls = 0;
+const flaky = mkClient(async (u, o) => { calls++; if (calls === 1) throw new Error('connection reset'); return reply({ ok: true, skills: [] })(); });
+eq((await flaky.agentSkillsGet({ principal: 'acct_a', skill: 'x' })).ok, true, 'get: a transport failure is retried once');
+eq(calls, 2, 'get: exactly two attempts');
+calls = 0;
+const down = mkClient(async () => { calls++; throw new Error('down'); });
+eq([(await down.agentSkillsGet({ principal: 'p', skill: 'x' })).error.code, calls], ['service_unavailable', 2], 'get: two attempts then service_unavailable');
+const big = { ok: true, skills: Array.from({ length: 65 }, (_, i) => ({ id: `skill.acct.s${i}`, name: `s${i}`, description: 'd'.repeat(1024), latest_version: '1.0.0', status: 'active', version_count: 1, instruction_bytes: 5, hooks: [], source: 'web' })) };
+const bigLen = JSON.stringify(big).length;
+if (bigLen < 66000) fail('fixture should be about 67 KB: ' + bigLen);
+calls = 0;
+const okBig = await mkClient(async () => { calls++; return reply(big)(); }).agentSkillsList({ principal: 'acct_a' });
+eq([okBig.ok, calls, m.validList(okBig.body)], [true, 1, true], 'a 67 KB list (65 skills with 1024-character descriptions) succeeds');
+calls = 0;
+const huge = await mkClient(async () => { calls++; return reply(big, 300000)(); }).agentSkillsList({ principal: 'acct_a' });
+eq([huge.ok, huge.error.code, huge.error.retryable, calls], [false, 'response_too_large', false, 1], 'over the cap: non-retryable, no retry');
+if (/idempotency_key/.test(JSON.stringify(huge.error))) fail('no retry-with-key remediation');
+calls = 0;
+const quoteBig = await mkClient(async () => { calls++; return reply(big)(); }).agentQuote({ principal: 'p' });
+eq([quoteBig.ok, quoteBig.error.code], [false, 'service_unavailable'], 'other agent routes keep the 64 KiB cap');
 console.log('hosted skills unit tests: ok');
 JS
 echo "ok - unit: switch, surface, arguments, notice built here, fence, one-row descriptions, identity, log content, error mapping"
@@ -187,7 +216,16 @@ assert_eq "$(skillnames "$(list narrow "$SIDN")")" "[]" "introspect names them b
 resn="$(tool narrow "$SIDN" e3d_list_skills '{}')"
 assert_contains "$(jq -r '.error.message // .result.content[0].text' <<< "$resn")" "unknown tool"
 assert_eq "$(n_agent skills/list)$(n_agent skills/get)" "00" "still nothing at billing"
-echo "ok - tools appear only when introspect AND the operator allowlist name them; refused calls never reach billing"
+start_server explicit E3D_MCP_HTTP_TOOLS="$OPTOOLS" E3D_MCP_SKILLS_HOSTED=1
+SIDC2="$(TOK="$TOK_C" sid_of explicit)"
+assert_not_contains "$(jq -r .result.instructions "$TMP/init.body")" "e3d_list_skills" "no paragraph for C"
+assert_eq "$(skillnames "$(TOK="$TOK_C" list explicit "$SIDC2")")" "[]" "key C (introspect sends no tools) with an explicit operator list naming the skills tools: absent"
+resc="$(TOK="$TOK_C" tool explicit "$SIDC2" e3d_get_skill '{"skill":"astronaut"}')"
+assert_contains "$(jq -r '.error.message // .result.content[0].text' <<< "$resc")" "unknown tool" "C call refused"
+resc="$(TOK="$TOK_C" tool explicit "$SIDC2" e3d_list_skills '{}')"
+assert_contains "$(jq -r '.error.message // .result.content[0].text' <<< "$resc")" "unknown tool" "C list refused"
+assert_eq "$(n_agent skills/list)$(n_agent skills/get)" "00" "billing never called for key C"
+echo "ok - tools appear only when introspect SENDS a tools list naming them AND the operator allowlist does; refused calls never reach billing"
 
 # list, get, isolation
 l="$(tool on "$SID" e3d_list_skills '{}')"
