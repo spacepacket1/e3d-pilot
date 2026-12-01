@@ -661,7 +661,9 @@ function agentSkillsWrite(res, b, route, bad) {
     k.vers ??= [{ version: k.latest ?? '1.0.0', status: 'active', source: 'web' }];
     const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(k.vers[k.vers.length - 1].version);
     const next = b.version ?? `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
-    if (b.version !== undefined && k.vers.some((v) => v.version === b.version)) return bad('version_not_increasing', { message: 'the version must be higher', latest_version: k.latest ?? '1.0.0' });
+    const cmp = (x, y) => { const p = x.split('.').map(Number); const q = y.split('.').map(Number); return p[0] - q[0] || p[1] - q[1] || p[2] - q[2]; };
+    const highest = k.vers.map((v) => v.version).sort(cmp).pop(); // the number to beat includes a version waiting for review
+    if (b.version !== undefined && cmp(b.version, highest) <= 0) return bad('version_not_increasing', { message: 'STUB: the version must be higher', latest_version: highest });
     // an assistant's version of an existing skill is HELD: the served latest does not move
     k.vers.push({ version: next, status: 'held', source: 'mcp', text }); k.count = k.vers.length; created = next;
   }
