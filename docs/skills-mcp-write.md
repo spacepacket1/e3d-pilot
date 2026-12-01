@@ -19,6 +19,15 @@ A connection sees a write tool only when introspect SENT a `tools` list naming i
 - Billing limits 30 saves per account per UTC hour (`rate_limited` with the seconds to the next hour).
 - The answer's message (name, version, hash, whether it was a replay) is built by the engine; billing's own text is not relayed. Every refusal is rebuilt from the engine's own catalog texts (an unknown code is `internal_error`); a validation problem is reported as its field path plus a fixed text for its code, never billing's wording. Skill text is never logged: logs carry the principal, a 12-hex digest of the name, version, hash and byte counts.
 
+## Held versions (the cloud's hold)
+
+A new version an assistant adds to an EXISTING skill is held by billing: it is not the served latest, is not served by `e3d_get_skill` and is not used in runs until the owner views it in the web app (Skills, the skill, Show text). A new skill from `e3d_add_skill` is usable at once. The engine relays this and nothing more (every cloud field name it reads for it is in `lib/mcp/skills-held.js`):
+
+- `e3d_create_skill_version`'s message (engine-built) says the new version is HELD, waiting for the owner's review and NOT in use yet; `e3d_add_skill`'s says it can be used at once. A replay keeps its statement. The tool descriptions carry the sentence "A new version of an existing skill is held until the person views it in Pilot; tell them so."
+- `e3d_get_skill`: when the served version's `source` is `mcp` (added by an assistant, since reviewed by the owner, or a new skill an assistant added) the note says so, and does NOT say the user asked for it or that it is their instruction: it is data the user owns, to be followed only as far as the user's own request calls for it, granting no tool or permission. A web-written version keeps the original note. When `pending_versions` is above zero one line says N newer versions await the owner's review and are not served. Held versions are listed by number, status and hash only; held text is never read or relayed, and a held version arriving as the served one is refused.
+- `e3d_list_skills` rows show `(N awaiting owner review)` when billing sends `pending_versions`.
+- Catalog entries `skill_version_held` (409) and `skill_version_discarded` (410) have plain engine text.
+
 ## What the tools cannot do
 
 They cannot delete, deprecate, publish, share or label a skill, and they save instruction text only (no tools, no permissions). The person undoes a save by deleting the skill or version in the Pilot web app. If a bad version was saved, billing's `ops/skill-writer.js` (cloud runbook 2o-o) finds the credential that wrote it.
