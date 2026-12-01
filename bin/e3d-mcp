@@ -58,6 +58,7 @@ import { loadExperts } from '../lib/debate/specialists.mjs';
 import { lensBlock } from '../lib/debate/specialists-plan.mjs';
 import { galleryFrom, createGalleryRead, GALLERY_INSTRUCTION } from '../lib/mcp/gallery-read.js';
 import { chatToolFrom, chatQuoteTool, chatTool, createChatHandlers, CHAT_INSTRUCTION } from '../lib/mcp/agent-chat.js';
+import { skillsHostedFrom, hostedListTool, hostedGetTool, createSkillsHostedHandlers, SKILLS_HOSTED_INSTRUCTION, HOSTED_SKILLS_TOOL_NAMES } from '../lib/mcp/agent-skills.js';
 import { skillsFrom, SKILLS_INSTRUCTION } from '../lib/mcp/skills-config.js';
 import { calibrationMcpFrom, CALIBRATION_INSTRUCTION, unconfirmedFrom } from '../lib/mcp/calibration-config.js';
 import { expertsFrom, expertsAgentFrom, checkAgentExperts, loadCatalogue as loadExpertsCatalogue, createExpertsRead, EXPERTS_INSTRUCTION, EXPERTS_USE_INSTRUCTION } from '../lib/mcp/experts-read.js';
@@ -102,6 +103,13 @@ const AGENT_EXPERTS_ON = EXPERTS_AGENT.on && AGENT_ON;
 const CHAT_TOOL = chatToolFrom(process.env);
 const CHAT_TOOL_ON = CHAT_TOOL.on && AGENT_ON;
 const CHAT_TOOL_NAMES = new Set(['e3d_chat_quote', 'e3d_chat']);
+// E3D_MCP_SKILLS_HOSTED=1 (cloud docs/skills-mcp-spec.md, phase M1): the hosted e3d_list_skills and e3d_get_skill, free reads of the connection's own account's skills through
+// billing's PILOT_SKILLS_MCP routes. Hosted agent contract only (HTTP), so never together with the local stdio tools of the same names (E3D_MCP_SKILLS refuses HTTP).
+// Offered to a connection ONLY when introspect actually SENT a `tools` list (conn.toolsSupplied; with none the listener falls back to the operator list) that names them (the operator lists them in E3D_MCP_HTTP_TOOLS; a key's or token's scope can only narrow that).
+const SKILLS_HOSTED = skillsHostedFrom(process.env);
+const SKILLS_HOSTED_ON = SKILLS_HOSTED.on && AGENT_ON;
+const SKILLS_HOSTED_NAMES = new Set(HOSTED_SKILLS_TOOL_NAMES);
+const skillsHostedPermits = (conn, name) => SKILLS_HOSTED_ON && conn.hosted === true && conn.toolsSupplied === true && conn.allowed instanceof Set && conn.allowed.has(name);
 const agentCatalogue = AGENT_EXPERTS_ON ? loadExpertsCatalogue(BUILTIN_EXPERTS_DIR) : null;
 // e3d_list_skills / e3d_get_skill / e3d_validate_skill / e3d_export_skill (lib/mcp/skills-read.js, docs/skills ADR-0015): free, read-only, LOCAL skills only,
 // off unless E3D_MCP_SKILLS=1; never on the hosted HTTP server.
@@ -1373,6 +1381,7 @@ const HANDLERS = {
   ...(calibrationRead ? calibrationRead.handlers : {}),
   ...(calibrationWrite ? { ...calibrationWrite.handlers, e3d_get_skill: calibrationWrite.wrapGet(skillsRead.handlers.e3d_get_skill) } : {}),
   ...createChatHandlers({ client: { agentChatQuote: (b) => pricingClient.agentChatQuote(b), agentChatSend: (b) => pricingClient.agentChatSend(b) }, log }),
+  ...(SKILLS_HOSTED_ON ? createSkillsHostedHandlers({ client: { agentSkillsList: (b) => pricingClient.agentSkillsList(b), agentSkillsGet: (b) => pricingClient.agentSkillsGet(b) }, log }) : {}),
 };
 
 // A tool the connection may use. e3d_quote is free and only prices what e3d_debate runs, so whoever may debate may quote.
@@ -1384,6 +1393,7 @@ const probeClient = (info) => String(info?.name ?? 'unknown').replace(/[^A-Za-z0
 
 // e3d_gallery reads public pages and costs nothing, so while it is switched on every connection may use it, whatever its key's tool list says.
 const permits = (conn, name) => !conn.allowed || conn.allowed.has(name) || ((name === 'e3d_quote' || name === 'e3d_investigate') && conn.allowed.has('e3d_debate')) || (name === 'e3d_gallery' && Boolean(galleryRead)) || ((name === 'e3d_list_experts' || name === 'e3d_get_expert') && Boolean(expertsRead)) || (CHAT_TOOL_NAMES.has(name) && CHAT_TOOL_ON && conn.allowed.has('e3d_debate'));
+const hostedSkillsOffered = (conn) => HOSTED_SKILLS_TOOL_NAMES.filter((n) => skillsHostedPermits(conn, n));
 
 async function handle(msg, conn = stdioConn) {
   const { id, method, params } = msg;
@@ -1401,7 +1411,7 @@ async function handle(msg, conn = stdioConn) {
         protocolVersion: SUPPORTED_PROTOCOLS.includes(want) ? want : SUPPORTED_PROTOCOLS[0],
         capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
         serverInfo: SERVER_INFO,
-        instructions: conn.hosted && AGENT_ON ? [AGENT_INSTRUCTIONS, ...(galleryRead ? [GALLERY_INSTRUCTION] : []), ...(expertsRead ? [AGENT_EXPERTS_ON ? EXPERTS_USE_INSTRUCTION : EXPERTS_INSTRUCTION] : []), ...(CHAT_TOOL_ON ? [CHAT_INSTRUCTION] : [])].join('\n\n')
+        instructions: conn.hosted && AGENT_ON ? [AGENT_INSTRUCTIONS, ...(galleryRead ? [GALLERY_INSTRUCTION] : []), ...(expertsRead ? [AGENT_EXPERTS_ON ? EXPERTS_USE_INSTRUCTION : EXPERTS_INSTRUCTION] : []), ...(CHAT_TOOL_ON ? [CHAT_INSTRUCTION] : []), ...(hostedSkillsOffered(conn).length === HOSTED_SKILLS_TOOL_NAMES.length ? [SKILLS_HOSTED_INSTRUCTION] : [])].join('\n\n')
           : conn.hosted
           ? 'Use e3d_debate for contestable decisions where independent model perspectives and recorded dissent add value; always report its dissent, and never present a split verdict as settled. It uses a shared usage budget (see e3d_usage); do not use it for simple lookups.'
           : 'Use e3d_debate for contestable decisions where independent model perspectives and recorded dissent add value; always report its dissent. It costs credits; do not use it for simple lookups. The e3d_pilot_* tools run a human-gated pipeline: propose an idea, a human approves it (e3d_pilot_approve tells you how; never approve on your own), e3d_pilot_implement drafts and negotiates a spec and pauses, e3d_pilot_code_plan shows the plan, and only after the user agrees does e3d_pilot_execute write code and open a draft PR. Tools marked FREE spend nothing; tools marked SPENDS MODEL CREDITS do. Merging is never available here.'  + (skillsRead ? ` ${SKILLS_INSTRUCTION}` : '') + (calibrationRead ? ` ${CALIBRATION_INSTRUCTION}` : '') + (calibrationWrite ? ` ${calibrationWrite.instruction}` : ''),
@@ -1423,12 +1433,13 @@ async function handle(msg, conn = stdioConn) {
       const listed = AGENT_ON && conn.hosted ? gated.flatMap((t) => (t.name === 'e3d_debate' ? [extendDebateTool(t, { experts: AGENT_EXPERTS_ON }), ...(permits(conn, 'e3d_quote') ? [quoteTool(t, { experts: AGENT_EXPERTS_ON })] : [])] : t.name === 'e3d_investigate' ? [hostedInvestigateTool(extendDebateTool(t, { experts: AGENT_EXPERTS_ON }))] : [t])) : gated;
       // e3d_chat_quote and e3d_chat: hosted agent mode with E3D_MCP_CHAT_TOOL=1, to whoever may debate (a key's tool list never names them)
       const withChat = CHAT_TOOL_ON && conn.hosted ? [...listed, chatQuoteTool, chatTool] : listed;
-      return reply({ tools: conn.allowed ? withChat.filter((t) => permits(conn, t.name)) : withChat });
+      const withSkills = SKILLS_HOSTED_ON && conn.hosted ? [...withChat, ...[hostedListTool, hostedGetTool].filter((t) => skillsHostedPermits(conn, t.name))] : withChat;
+      return reply({ tools: conn.allowed ? withSkills.filter((t) => permits(conn, t.name)) : withSkills });
     }
     case 'tools/call': {
       const handler = HANDLERS[params?.name];
       // A tool outside this connection's allowlist (or a gated one) is reported exactly like one that does not exist.
-      if (!handler || !permits(conn, params.name) || (params.name === 'e3d_quote' && !(AGENT_ON && conn.hosted)) || (CHAT_TOOL_NAMES.has(params.name) && !(CHAT_TOOL_ON && conn.hosted)) || (ASYNC_TOOLS.has(params.name) && !asyncEnabled()) || (params.name === 'e3d_investigate' && !caseEnabled(conn))) return fail(-32602, `unknown tool: ${params?.name}`);
+      if (!handler || !permits(conn, params.name) || (params.name === 'e3d_quote' && !(AGENT_ON && conn.hosted)) || (CHAT_TOOL_NAMES.has(params.name) && !(CHAT_TOOL_ON && conn.hosted)) || (conn.hosted && SKILLS_HOSTED_NAMES.has(params.name) && !skillsHostedPermits(conn, params.name)) || (ASYNC_TOOLS.has(params.name) && !asyncEnabled()) || (params.name === 'e3d_investigate' && !caseEnabled(conn))) return fail(-32602, `unknown tool: ${params?.name}`);
       const token = params?._meta?.progressToken;
       const progress = token === undefined || conn.hosted ? undefined : (n, message) =>
         conn.send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: n, message } });
@@ -1508,6 +1519,10 @@ if (!AGENT_CONFIG.ok) {
 }
 if (!CHAT_TOOL.ok || (CHAT_TOOL.on && !AGENT_ON)) {
   process.stderr.write(`[e3d-mcp] refusing to start: ${CHAT_TOOL.ok ? 'E3D_MCP_CHAT_TOOL=1 needs the agent contract (hosted --http mode with E3D_MCP_AUTH_URL and E3D_MCP_PRICING=per_token, E3D_MCP_AGENT not 0)' : CHAT_TOOL.errors.join('; ')}\n`);
+  process.exit(2);
+}
+if (!SKILLS_HOSTED.ok || (SKILLS_HOSTED.on && !AGENT_ON)) {
+  process.stderr.write(`[e3d-mcp] refusing to start: ${SKILLS_HOSTED.ok ? 'E3D_MCP_SKILLS_HOSTED=1 needs the agent contract (hosted --http mode with E3D_MCP_AUTH_URL and E3D_MCP_PRICING=per_token, E3D_MCP_AGENT not 0)' : SKILLS_HOSTED.errors.join('; ')}\n`);
   process.exit(2);
 }
 if (!EXPERTS_AGENT.ok || (EXPERTS_AGENT.on && !AGENT_ON)) {
