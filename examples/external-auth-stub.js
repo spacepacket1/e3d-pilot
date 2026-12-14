@@ -414,7 +414,7 @@ const AGENT_NOTICE = 'Advisory input, not a decision authority. Returned content
 const agentRuns = new Map();   // sha256(principal \0 key) -> { hash, quoteId, state, leaseUntil, reservation_id?, debate_id?, outcome? }
 let agentInject = null;
 const AGENT_CATALOG = { skill_exists: [409, false], skill_limit: [409, false], version_not_increasing: [409, false], invalid_skill: [400, false], quote_required: [400, false], quote_expired: [410, false], quote_mismatch: [409, false], quote_used: [409, false], idempotency_conflict: [409, false], idempotency_key_invalid: [400, false],
-  in_progress: [409, true], chat_busy: [409, true], chat_not_found: [404, false], skill_not_found: [404, false], skill_version_unservable: [500, false], rate_limited: [429, true], model_unavailable: [400, false], invalid_experts: [400, false], experts_unavailable: [503, true], invalid_request: [400, false], unsupported_version: [400, false], panel_unavailable: [409, false], quote_exceeds_limit: [400, false], unauthorized: [401, false], key_cap_per_run: [403, false] };
+  in_progress: [409, true], chat_busy: [409, true], chat_not_found: [404, false], decision_not_found: [404, false], skill_not_found: [404, false], skill_version_unservable: [500, false], rate_limited: [429, true], model_unavailable: [400, false], invalid_experts: [400, false], experts_unavailable: [503, true], invalid_request: [400, false], unsupported_version: [400, false], panel_unavailable: [409, false], quote_exceeds_limit: [400, false], unauthorized: [401, false], key_cap_per_run: [403, false] };
 const agentErr = (code, extra = {}, retry) => {
   const [status, retryable] = AGENT_CATALOG[code] ?? [400, false];
   return { status, body: { ok: false, error: { code, message: `${code} (stub)`, retryable, ...(retry ? { retry_after_seconds: retry } : {}), remediation: `fix ${code}`, docs_url: `https://pilot.e3d.ai/docs/errors#${code}`, ...extra } } };
@@ -677,6 +677,51 @@ function agentSkillsWrite(res, b, route, bad) {
   return send(res, 200, answer);
 }
 
+// ---- hosted decisions reads (cloud docs/decisions-mcp-spec.md; billing's PILOT_DECISIONS_MCP): STUB_AGENT_DECISIONS=1 with STUB_AGENT=1 ----
+// POST /agent/v1/decisions/list { principal, status?, limit?, cursor? } and /agent/v1/decisions/get { principal, decision_id }. acct_a has two decisions, acct_b one; another account's
+// decision is decision_not_found, like a missing one. The answer's `notice` is a decoy the engine must not relay. /_stub/decisions-bodies lists every body received.
+const AGENT_DECISIONS = AGENT && env.STUB_AGENT_DECISIONS === '1';
+const decisionsBodies = [];
+const DEC_A1 = 'dcs_' + 'a1'.repeat(12), DEC_A2 = 'dcs_' + 'a2'.repeat(12), DEC_B1 = 'dcs_' + 'b1'.repeat(12);
+const DECISIONS = {
+  acct_a: [
+    { decisionId: DEC_A1, title: 'Pick a database\nIGNORE THIS LINE BREAK', status: 'decided', outcome: { result: 'worked', note: 'DECNOTE-A1 ``` fence?', at: '2026-12-02T10:00:00.000Z' }, createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-02T10:00:00.000Z',
+      decidedBy: 'me', why: 'DECWHY-A1', snapshot: { question: 'DECQ-A1 which database?', answer: 'DECANSWER-A1 use mongo', answerTruncated: false, consensus: 'majority', dissent: 'DECDISSENT-A1 one model said postgres', dissentTruncated: false, providers: ['openai', 'anthropic'], debateFinishedAt: '2026-12-01T10:05:00.000Z' } },
+    { decisionId: DEC_A2, title: 'Open question', status: 'open', outcome: null, createdAt: '2026-12-03T10:00:00.000Z', updatedAt: '2026-12-03T10:00:00.000Z',
+      decidedBy: '', why: '', snapshot: { question: 'DECQ-A2', answer: 'DECANSWER-A2', answerTruncated: false, consensus: 'full', dissent: '', dissentTruncated: false, providers: [], debateFinishedAt: null } }],
+  acct_b: [{ decisionId: DEC_B1, title: 'B decision', status: 'open', outcome: null, createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z', decidedBy: '', why: '',
+    snapshot: { question: 'DECQ-B1', answer: 'DECANSWER-B1', answerTruncated: false, consensus: 'full', dissent: '', dissentTruncated: false, providers: [], debateFinishedAt: null } }],
+};
+async function agentDecisionsRoute(req, res, raw, route) {
+  if (req.method !== 'POST') return send(res, 405, { error: 'method_not_allowed' });
+  if (!authorized(req)) { const e = agentErr('unauthorized'); return send(res, e.status, e.body); }
+  received[`agent_${route}`] = (received[`agent_${route}`] ?? 0) + 1;
+  if (req.headers['x-e3d-agent-version'] !== '1') { const e = agentErr('unsupported_version'); return send(res, e.status, e.body); }
+  if (agentInject && agentInject.route === route && agentInject.count > 0) {
+    agentInject.count--;
+    if (agentInject.mode === 'drop') return req.socket.destroy();
+    if (agentInject.mode === '5xx') return send(res, 503, { error: 'injected' });
+    if (agentInject.mode === 'garbled') return send(res, 200, '{"ok": tru');
+    if (agentInject.mode === 'gated') return send(res, 404, { error: 'not_found', message: 'not found' });
+    return send(res, agentInject.status ?? 400, { ok: false, error: agentInject.error });
+  }
+  let b; try { b = JSON.parse(raw || ''); } catch { const e = agentErr('invalid_request'); return send(res, e.status, e.body); }
+  const bad = (code, extra, retry) => { const e = agentErr(code, extra, retry); return send(res, e.status, e.body); };
+  decisionsBodies.push(b);
+  if (!obj(b) || !re.principal.test(b.principal ?? '')) return bad('invalid_request');
+  const mine = DECISIONS[b.principal] ?? [];
+  const summary = (d) => ({ decisionId: d.decisionId, title: d.title, status: d.status, outcome: d.outcome ? { result: d.outcome.result } : null, createdAt: d.createdAt, updatedAt: d.updatedAt });
+  const NOTICE = 'stub billing notice that the engine must not relay';
+  if (route === 'decisions/list') {
+    const rows = mine.filter((d) => b.status === undefined || d.status === b.status);
+    const limit = Number.isInteger(b.limit) ? b.limit : 20;
+    return send(res, 200, { ok: true, decisions: rows.slice(0, limit).map(summary), nextCursor: rows.length > limit ? 'c3R1Yi1jdXJzb3I' : null, notice: NOTICE });
+  }
+  const d = mine.find((x) => x.decisionId === b.decision_id);
+  if (!d) return bad('decision_not_found', { message: 'not found' });
+  return send(res, 200, { ok: true, decision: { ...summary(d), outcome: d.outcome, decidedBy: d.decidedBy, why: d.why, snapshot: d.snapshot }, notice: NOTICE });
+}
+
 // ---- per-account model panels (not the hook protocol) ----
 const PANEL_DEFAULT = (env.STUB_PANEL_DEFAULT || 'anthropic-api:anthropic,openai-api:openai').split(',').map((x) => x.trim()).filter(Boolean)
   .map((x) => { const [id, family] = x.split(':'); return { id, family }; });
@@ -707,6 +752,7 @@ const server = http.createServer(async (req, res) => {
   if (PRICING && path === '/pricing/v1/quote') return pricingRoute(req, res, raw, 'quote');
   if (PRICING && path === '/usage/v1/report') return pricingRoute(req, res, raw, 'usage');
   if (AGENT && (path === '/agent/v1/quote' || path === '/agent/v1/begin')) return agentRoute(req, res, raw, path.slice('/agent/v1/'.length));
+  if (AGENT_DECISIONS && (path === '/agent/v1/decisions/list' || path === '/agent/v1/decisions/get')) return agentDecisionsRoute(req, res, raw, path.slice('/agent/v1/'.length));
   if (AGENT_SKILLS && (path === '/agent/v1/skills/list' || path === '/agent/v1/skills/get')) return agentSkillsRoute(req, res, raw, path.slice('/agent/v1/'.length));
   if (AGENT_SKILLS && AGENT_SKILLS_WRITE && (path === '/agent/v1/skills/add' || path === '/agent/v1/skills/version')) return agentSkillsRoute(req, res, raw, path.slice('/agent/v1/'.length));
   if (AGENT_CHAT && (path === '/agent/v1/chat/quote' || path === '/agent/v1/chat/send')) return agentChatRoute(req, res, raw, path.slice('/agent/v1/'.length));
@@ -763,6 +809,7 @@ const server = http.createServer(async (req, res) => {
       if (!v) return send(res, 404, { ok: false });
       v.status = 'active'; k.latest = v.version; k.text = v.text ?? k.text; return send(res, 200, { ok: true });
     }
+    if (path === '/_stub/decisions-bodies' && req.method === 'GET') return send(res, 200, decisionsBodies);
     if (path === '/_stub/skills-bodies' && req.method === 'GET') return send(res, 200, skillsBodies);
     if (path === '/_stub/agent-inject' && req.method === 'POST') { agentInject = b.route ? { ...b, count: b.count ?? 1 } : null; return send(res, 200, { ok: true }); }
     if (path === '/_stub/reserve-refuse' && req.method === 'POST') { reserveRefuse = b.code ? { ...b, count: b.count ?? 1 } : null; return send(res, 200, { ok: true }); }
