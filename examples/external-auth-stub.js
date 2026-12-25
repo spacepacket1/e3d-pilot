@@ -428,7 +428,7 @@ function agentFor(outcome, result, truncated, quoteCredits, charged) {
   return { schema_version: 1, cost: { quote_credits: quoteCredits, charged_credits: charged }, dissent_items: items, recommended_next_step: next, notice: AGENT_NOTICE };
 }
 const KEY_LIMITS = { cap_per_run_credits: null, cap_daily_credits: 2000, cap_daily_remaining_credits: 1688, cap_total_credits: null, cap_total_remaining_credits: null, service_max_per_run_credits: QUOTE_MAX_CREDITS };
-const SKILL_DEFS = env.STUB_AGENT_SKILL_DEFS ? JSON.parse(readFileSync(env.STUB_AGENT_SKILL_DEFS, 'utf8')) : null;
+let SKILL_DEFS = env.STUB_AGENT_SKILL_DEFS ? JSON.parse(readFileSync(env.STUB_AGENT_SKILL_DEFS, 'utf8')) : null;
 async function agentRoute(req, res, raw, route) {
   if (req.method !== 'POST') return send(res, 405, { error: 'method_not_allowed' });
   if (!authorized(req)) { const e = agentErr('unauthorized'); return send(res, e.status, e.body); }
@@ -444,13 +444,14 @@ async function agentRoute(req, res, raw, route) {
   let b; try { b = JSON.parse(raw || ''); } catch { const e = agentErr('invalid_request'); return send(res, e.status, e.body); }
   const bad = (code, extra, retry) => { const e = agentErr(code, extra, retry); return send(res, e.status, e.body); };
   // user_skills (M4): STUB_AGENT_USER_SKILLS=1 with STUB_AGENT_SKILL_DEFS=<file of { principal, skills: [definition] }>, the skills of every account of this stub; =ignore is an older billing.
-  let seats = null;
+  let seats = null; let gone = false; // gone: a named skill does not exist (any more); begin refuses it only when it claims, so a finished run still replays
   if (obj(b) && b.user_skills !== undefined && env.STUB_AGENT_USER_SKILLS !== 'ignore') {
     if (env.STUB_AGENT_USER_SKILLS !== '1' || !SKILL_DEFS || !Array.isArray(b.user_skills)) return bad('invalid_request', { message: 'invalid user_skills' });
     seats = [];
     for (const x of b.user_skills) {
       const d = SKILL_DEFS.skills.find((y) => (y.id === x.skill || y.id.split('.').pop() === x.skill) && (x.version === undefined || y.version === x.version));
-      if (!d) return bad('skill_not_found');
+      if (!d && route === 'quote') return bad('skill_not_found');
+      if (!d) { gone = true; continue; }
       seats.push({ pin: { id: d.id, name: d.id.split('.').pop(), version: d.version, provider: x.provider }, definition: d });
     }
   }
@@ -516,6 +517,7 @@ async function agentRoute(req, res, raw, route) {
     return { q };
   };
   const claim = (row) => {
+    if (gone) return bad('skill_not_found');
     const c = claimQuote();
     if (c.err) return bad(...c.err);
     c.q.agent.key = id;
@@ -834,6 +836,7 @@ const server = http.createServer(async (req, res) => {
       if (!v) return send(res, 404, { ok: false });
       v.status = 'active'; k.latest = v.version; k.text = v.text ?? k.text; return send(res, 200, { ok: true });
     }
+    if (path === '/_stub/skill-defs-delete' && req.method === 'POST') { SKILL_DEFS = { ...SKILL_DEFS, skills: SKILL_DEFS.skills.filter((x) => !x.id.endsWith(`.${b.name}`)) }; return send(res, 200, { ok: true }); }
     if (path === '/_stub/decisions-bodies' && req.method === 'GET') return send(res, 200, decisionsBodies);
     if (path === '/_stub/skills-bodies' && req.method === 'GET') return send(res, 200, skillsBodies);
     if (path === '/_stub/agent-inject' && req.method === 'POST') { agentInject = b.route ? { ...b, count: b.count ?? 1 } : null; return send(res, 200, { ok: true }); }

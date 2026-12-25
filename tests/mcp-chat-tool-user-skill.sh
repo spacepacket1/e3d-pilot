@@ -122,7 +122,7 @@ echo "ok - quote, send, idempotent retry, refusals relayed with their reason"
 start_stub s2 STUB_AGENT_USER_SKILLS=ignore
 start_server blind "${ON[@]}"
 SIDX="$(sid_of blind)"
-res="$(tool blind "$SIDX" e3d_chat_quote "$(chat "$A")")"; assert_eq "$(code "$res")" "skills_unavailable" "no echo: refused"
+res="$(tool blind "$SIDX" e3d_chat_quote "$(chat "$A")")"; assert_eq "$(jq -c '.result.structuredContent.error | [.code, .reason, .retryable]' <<< "$res")" '["invalid_user_skill","not_confirmed",false]' "no echo: refused, not retryable"
 start_stub s3 STUB_AGENT_USER_SKILLS=
 start_server older "${ON[@]}"
 SIDX="$(sid_of older)"

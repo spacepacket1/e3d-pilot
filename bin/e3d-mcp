@@ -14,7 +14,7 @@
 // rounds/providers/concurrency are capped (E3D_MCP_MAX_ROUNDS, E3D_MCP_MAX_PROVIDERS,
 // E3D_MCP_MAX_CONCURRENT, E3D_MCP_TIMEOUT_SEC). Nothing here writes to a repo.
 
-import { mkdtemp, writeFile, readFile, readdir, lstat, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, readdir, lstat, rm, stat } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -57,7 +57,7 @@ import { validatePricingConfig, createPricingClient, limitsForPlan, pricedError,
 import { loadExperts } from '../lib/debate/specialists.mjs';
 import { lensBlock } from '../lib/debate/specialists-plan.mjs';
 import { galleryFrom, createGalleryRead, GALLERY_INSTRUCTION } from '../lib/mcp/gallery-read.js';
-import { userSkillsHostedFrom, CHAT_USER_SKILL_INSTRUCTION, DEBATE_USER_SKILLS_INSTRUCTION, checkUserSkills, seatSkillsEcho, seatSkillsRun, seatSkillsResult } from '../lib/mcp/agent-user-skills.js';
+import { userSkillsHostedFrom, CHAT_USER_SKILL_INSTRUCTION, DEBATE_USER_SKILLS_INSTRUCTION, checkUserSkills, seatSkillsEcho, seatSkillsRun, seatSkillsResult, seatsMatch } from '../lib/mcp/agent-user-skills.js';
 import { chatToolFrom, chatQuoteTool, chatTool, chatQuoteToolUserSkill, chatToolUserSkill, createChatHandlers, CHAT_INSTRUCTION } from '../lib/mcp/agent-chat.js';
 import { decisionsHostedFrom, decisionsListTool, decisionsGetTool, createDecisionsHostedHandlers, DECISIONS_HOSTED_INSTRUCTION, HOSTED_DECISIONS_TOOL_NAMES } from '../lib/mcp/agent-decisions.js';
 import { skillsHostedFrom, hostedListTool, hostedGetTool, createSkillsHostedHandlers, SKILLS_HOSTED_INSTRUCTION, HOSTED_SKILLS_TOOL_NAMES } from '../lib/mcp/agent-skills.js';
@@ -592,7 +592,8 @@ function expertsPriced(plan, ex, lensBytes) {
   const x = expertsPlan({ list: plan.expertsRequested, lens_bytes: lensBytes }, plan.providers); // every id built in, pinned hash equal, every lens block within lens_bytes
   return x.error ? { error: 'an expert does not fit the priced lens size or this server\'s catalogue' } : { experts: x.experts };
 }
-const skillsRefused = (why) => agentError('skills_unavailable', { message: `the skills could not be run (${why}); nothing was held or charged` });
+// Permanent for this call (the same request is refused again), so never a retryable code.
+const skillsRefused = (reason, why) => agentError('invalid_skill_attachments', { message: `the skills could not be run (${why}); nothing was held or charged`, extra: { reason } });
 const expertsRefused = (why) => agentError('experts_unavailable', { message: `experts could not be run (${why}); nothing was held or charged` });
 const unexpected = () => agentError('internal_error', { message: 'billing answered with something unexpected' });
 // The limits a debate runs under, from an agent quote that carries them (max_tokens, answer_bytes and, with search, cite_bytes), else null.
@@ -629,7 +630,7 @@ async function toolQuote(args, _progress, ctx) {
   let us = null;
   if (plan.skillsRequested) {
     us = seatSkillsEcho(plan.skillsRequested, r.body.quote.user_skills);
-    if (!us) { log(`agent: user skills not priced by billing principal=${ctx.principal}`); return errorResult(skillsRefused('billing did not price them')); }
+    if (!us) { log(`agent: user skills not priced by billing principal=${ctx.principal}`); return errorResult(skillsRefused('not_confirmed', 'billing did not price them')); }
   }
   log(`agent: quote issued principal=${ctx.principal} quote_id=${r.body.quote.quote_id} max_credits=${r.body.quote.max_credits}`);
   return quoteResult(r.body, r.body.quote.search?.enabled === true, us);
@@ -674,7 +675,6 @@ async function agentPrepare(args, plan, principal) {
       const ok = expertsPriced(plan, aq.experts, aq.lens_bytes);
       if (ok.error) { log(`agent: experts not priced by billing principal=${principal} (${ok.error})`); return { error: expertsRefused(ok.error) }; }
     }
-    if (plan.skillsRequested && !seatSkillsEcho(plan.skillsRequested, aq.user_skills)) { log(`agent: user skills not priced by billing principal=${principal}`); return { error: skillsRefused('billing did not price them') }; }
   }
   // a quote the caller brought is checked by billing at begin; its search flag is what this server would have asked for
   const searchEnabled = aq ? aq.search?.enabled === true : Boolean(body.searches);
@@ -688,6 +688,11 @@ async function agentPrepare(args, plan, principal) {
   }
   const br = await pricingClient.agentBegin({ principal, idempotency_key: args.idempotency_key, quote_id: quoteId, question_sha256: body.question_sha256, providers: body.providers, rounds: body.rounds, max_words: body.max_words, search_enabled: searchEnabled, ...(body.case_mode ? { case_mode: true } : {}), ...(body.experts ? { experts: body.experts } : {}), ...(body.user_skills ? { user_skills: body.user_skills } : {}) });
   if (!br.ok) return { error: br.error };
+  // A stored run is this call's only when billing says it ran with exactly these skills: a billing that ignores the field would answer with a run without them.
+  if (br.body.status === 'replayed' && plan.skillsRequested && !seatsMatch(plan.skillsRequested, br.body.user_skills?.seats)) {
+    log(`agent: replay without the skills asked for principal=${principal} quote_id=${quoteId}`);
+    return { error: agentError('idempotency_conflict', { message: 'the stored run of this idempotency_key did not use these skills; nothing ran and nothing more was charged. Use a new key for a different request' }) };
+  }
   if (br.body.status === 'replayed') { log(`agent: replayed principal=${principal} quote_id=${quoteId}`); return { replay: agentReplay(br.body, plan, args) }; }
   if (br.body.status !== 'new' || br.body.request_id !== quoteId) return { error: unexpected() };
   // With experts, begin's answer is the authority (it validated them against the quote row, whichever way the quote came): same echo check, and the plan
@@ -701,7 +706,7 @@ async function agentPrepare(args, plan, principal) {
   if (plan.skillsRequested) {
     const given = seatSkillsRun(plan.skillsRequested, br.body.user_skills);
     const sk = given ? skillsPlan(given, plan.providers) : null;
-    if (!sk || sk.error) { log(`agent: begin without usable user skills principal=${principal} quote_id=${quoteId}${sk ? ` (${stripError(sk.error)})` : ''}`); return { error: skillsRefused(sk ? 'this server refused a definition' : 'billing did not send what was asked for') }; }
+    if (!sk || sk.error) { log(`agent: begin without usable user skills principal=${principal} quote_id=${quoteId}${sk ? ` (${stripError(sk.error)})` : ''}`); return { error: sk ? skillsRefused('definition_refused', 'this server refused a definition') : skillsRefused('not_confirmed', 'billing did not send what was asked for') }; }
     plan.skills = sk.skills;
     plan.skillSeats = seatSkillsResult(br.body.user_skills.seats);
   }
@@ -722,6 +727,7 @@ async function reportUsage(handle, file, { observer = false } = {}) {
     : `pricing: usage report not accepted debate_id=${handle.debate_id} (${r.code ?? r.why}${r.why && r.code ? `: ${r.why}` : ''}); finalizing anyway`);
 }
 
+const SKILLS_TMP = 'skills-tmp'; // the child's TMPDIR in the run directory of a run with skills
 // Runs one reserved debate to its end and commits what actually happened (shared by e3d_debate and the async runner). The
 // caller holds an execution slot (slots.acquire). onStarted runs after the durable "models started" marker
 // (metering.start) and before any model is invoked. signal (async runs) stops the debate: a cancelled debate is an error
@@ -788,9 +794,10 @@ async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } 
     if (!(await metering.start(handle))) return { startFailed: true };
     ran = true;
     await onStarted?.();
+    if (sk) await mkdir(join(dir, SKILLS_TMP), { mode: 0o700 });
     const r = await run(debateBin, cliArgs, {
       timeoutMs, signal,
-      env: withSkillsEnv(sk, { ...process.env, ...samplingEnv, ...debateEnvFor(limits), ...(ex ? { E3D_SPECIALISTS: '1' } : {}), E3D_DEBATE_TIMEOUT_SEC: String(Math.max(Math.floor(timeoutMs / 1000), 1)) }),
+      env: withSkillsEnv(sk, dir, { ...process.env, ...samplingEnv, ...debateEnvFor(limits), ...(ex ? { E3D_SPECIALISTS: '1' } : {}), E3D_DEBATE_TIMEOUT_SEC: String(Math.max(Math.floor(timeoutMs / 1000), 1)) }),
       onStderr: (s) => { for (const m of s.matchAll(/^=== (.+?) ===$/gm)) progress?.(++step, m[1]); },
     });
     lastRun = r;
@@ -881,14 +888,15 @@ async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } 
       const spent = usageFromTranscript(t, question, { synthesized: /\n## Synthesis/.test(t) || (lastRun ? !lastRun.timedOut : false) });
       await metering.commit(handle, spent, { outcome: 'error', duration_ms: Date.now() - started, models: modelsFromTranscript(t, { synthesizer, calls: spent.calls }), ...(handle.finalize ? { transcript: t || null } : {}) }).catch(() => {});
     }
-    if (dir) { const gone = rm(dir, { recursive: true, force: true }).catch(() => {}); if (sk) await gone; }
+    if (dir) { const gone = rm(dir, { recursive: true, force: true, maxRetries: sk ? 5 : 0, retryDelay: 100 }).catch(() => {}); if (sk) await gone; }
   }
 }
 
 // The environment a hosted-skills debate needs on top of the plan's limits. Switches this run does not use are removed, so the engine never sees a setting the host happened to have.
-function withSkillsEnv(sk, env) {
+function withSkillsEnv(sk, dir, env) {
   delete env.E3D_SKILLS; // the local umbrella switch never reaches a hosted run
   if (!sk) return env;
+  env.TMPDIR = join(dir, SKILLS_TMP); // the engine's work directory and its adapters' hold the lens files and prompts, so the skill text: removed with the run directory
   for (const k of ['E3D_SKILLS_SEATS', 'E3D_SKILLS_OBSERVER', 'E3D_DEBATE_OBSERVER_MAX_TOKENS', 'E3D_DEBATE_OBSERVER_INPUT_BYTES_MAX']) delete env[k];
   Object.assign(env, { E3D_SPECIALISTS: '1', E3D_SKILLS_V1: '1', E3D_SKILLS_HOSTED: '1' });
   if (sk.seats.length) env.E3D_SKILLS_SEATS = '1';
@@ -921,6 +929,8 @@ async function toolDebate(args, progress, ctx, caseOpts = null) {
   // experts are priced only on the agent path (quote, key and begin): without a key the legacy path would run them unpriced, so it refuses
   if (plan.expertsRequested && !(agent && args.idempotency_key !== undefined)) return errorResult(agentError('invalid_request', { message: 'experts need an idempotency_key, and the quote_id from e3d_quote with the same experts' }));
   if (plan.skillsRequested && !(agent && args.idempotency_key !== undefined)) return errorResult(agentError('invalid_request', { message: 'user_skills need an idempotency_key, and the quote_id from e3d_quote with the same user_skills' }));
+  // The quote_id too: a server-made quote would resolve the skills again BEFORE the key is checked, so a repeat of a finished, paid run would fail once its skill is deleted or deprecated.
+  if (plan.skillsRequested && args.quote_id === undefined) return errorResult(agentError('quote_required', { message: 'user_skills need the quote_id from e3d_quote with the same user_skills; on a retry send the same quote_id and key again' }));
   const { question, mode, rounds, maxWords, providers, synthesizer, selection, selectionNote, panel } = plan;
 
   const principal = ctx?.principal ?? 'local';
@@ -1739,23 +1749,31 @@ async function planWebRun(fields, { perToken = null, experts = null, skills = nu
 }
 
 // A process killed in the middle of a skills run (SIGKILL, power loss) can leave its private hosted-skills file in a temporary run directory. At start the file (never the
-// directory, never anything else) is removed from run directories of this user, private (0700) and older than the longest a run can last plus a margin.
+// run directory itself) is removed from run directories of this user, private (0700) and older than the longest a run can last plus a margin.
 async function sweepStaleHostedFiles() {
+  // The same for the temporary directory of a skills run inside it (SKILLS_TMP), and for the work directories (e3d-debate.XXXXXX) engines before that change left in the shared
+  // temporary directory: they hold the lens files and prompts of the run. Only those of a run with skills (skills.json); any other debate's directory is left alone.
   const base = tmpdir();
   const maxAgeMs = 6 * 3600 * 1000;
-  let removed = 0;
+  let removed = 0; let dirs = 0;
   try {
     for (const name of await readdir(base)) {
-      if (!/^e3d-mcp-[A-Za-z0-9]{6}$/.test(name)) continue;
+      const work = /^e3d-debate\.[A-Za-z0-9]{6}$/.test(name);
+      if (!work && !/^e3d-mcp-[A-Za-z0-9]{6}$/.test(name)) continue;
       const d = join(base, name);
       const st = await lstat(d).catch(() => null);
       if (!st || !st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0 || Date.now() - st.mtimeMs < maxAgeMs) continue;
+      const t = work ? d : join(d, SKILLS_TMP);
+      const ts = await lstat(work ? join(d, 'skills.json') : t).catch(() => null);
+      if (ts && (work ? ts.isFile() : ts.isDirectory())) { await rm(t, { recursive: true, force: true }).then(() => { dirs += 1; }, () => {}); }
+      if (work) continue;
       const f = join(d, 'hosted-skills.json');
       const fs = await lstat(f).catch(() => null);
       if (fs && fs.isFile()) { await rm(f, { force: true }); removed += 1; }
     }
   } catch { /* nothing to sweep */ }
   if (removed) log(`swept ${removed} stale hosted-skills file${removed === 1 ? '' : 's'} left by an earlier process`);
+  if (dirs) log(`swept ${dirs} stale skills work director${dirs === 1 ? 'y' : 'ies'} left by an earlier process`);
 }
 
 // The external hook: validate everything, then recover crashed work and start outbox delivery BEFORE listening.

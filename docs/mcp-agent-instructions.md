@@ -89,6 +89,6 @@ When the server lists `user_skills` on the two debate tools (`E3D_MCP_SKILLS_DEB
 
 ```md
 - To have a debate use the user's own saved skills, pass `user_skills: [{ "skill": "<name>", "provider": "<a provider of the panel>" }]` on
-  both `e3d_quote` and `e3d_debate`, only when the user asked for them. One skill per provider; not together with `experts`. The quote
+  both `e3d_quote` and `e3d_debate`, only when the user asked for them. `e3d_debate` then needs the `quote_id`. One skill per provider; not together with `experts`. The quote
   names each skill, its version and the price without them.
 ```

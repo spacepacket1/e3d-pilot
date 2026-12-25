@@ -5,7 +5,8 @@
 Hosted-only capabilities, each off by default. Nothing changes for the local package.
 
 - `e3d_chat_quote` and `e3d_chat` can take `user_skill`: one of the person's own saved skills for one message (`E3D_MCP_SKILLS_CHAT_HOSTED=1`, with `E3D_MCP_SKILLS_HOSTED=1` and `E3D_MCP_CHAT_TOOL=1`). Billing prices, pins and runs it. New error code `invalid_user_skill`.
-- `e3d_quote` and `e3d_debate` can take `user_skills`: the person's own saved skills, one per provider of the panel (`E3D_MCP_SKILLS_DEBATE_HOSTED=1`, with `E3D_MCP_SKILLS_HOSTED=1` and hosted skill seats). Priced and pinned by billing, needs an `idempotency_key`, never run unpriced. New error code `invalid_skill_attachments`. A call that names `user_skills` where it is not offered is refused, not ignored.
+- `e3d_quote` and `e3d_debate` can take `user_skills`: the person's own saved skills, one per provider of the panel (`E3D_MCP_SKILLS_DEBATE_HOSTED=1`, with `E3D_MCP_SKILLS_HOSTED=1` and hosted skill seats). Priced and pinned by billing, needs the `quote_id` and an `idempotency_key`, never run unpriced. New error code `invalid_skill_attachments`. A call that names `user_skills` where it is not offered is refused, not ignored.
+- A debate with hosted skills keeps the engine's temporary files (which hold the skill text) in the run's own private directory, removed when the run ends. At start the server also removes such leftovers of earlier versions and killed processes, older than 6 hours. This applies to web runs too.
 
 ## 0.3.1
 

@@ -52,14 +52,15 @@ vendor_env=(ANTHROPIC_API_KEY=k-anth ANTHROPIC_API_BASE_URL="http://127.0.0.1:$V
 prompts_with() { jq -c --arg s "$1" 'select(.body.messages[0].content | contains($s))' "$VREQ" | wc -l | tr -d ' '; }
 
 DEBATE="$TMP/wrap-debate"; ARGS="$TMP/debate.args"; : > "$ARGS"
-printf '#!/usr/bin/env bash\necho "$*" >> "%s"\nexec "%s" "$@"\n' "$ARGS" "$ROOT/bin/e3d-debate" > "$DEBATE"; chmod +x "$DEBATE"
+HELD="$TMP/held.count"   # how many files under the child's own TMPDIR hold skill text when the engine has finished
+printf '#!/usr/bin/env bash\necho "$*" >> "%s"\n"%s" "$@"; rc=$?\necho "$TMPDIR $(grep -rl SEATMARK "$TMPDIR" | wc -l | tr -d " ")" >> "%s"\nexit $rc\n' "$ARGS" "$ROOT/bin/e3d-debate" "$HELD" > "$DEBATE"; chmod +x "$DEBATE"
 n_debates() { wc -l < "$ARGS" | tr -d ' '; }
 n_res() { ledger | jq '.reservations | length'; }
 OPTOOLS="e3d_debate,e3d_usage,e3d_list_providers,e3d_list_skills,e3d_get_skill"
 start_server() { # start_server <name> [VAR=value ...]   (uses the current $URL)
   local name="$1"; shift
-  : > "$TMP/$name.port"
-  env E3D_MCP_AUTH_URL="$URL" E3D_MCP_AUTH_SERVICE_TOKEN="$SVC" E3D_MCP_DEBATE_BIN="$DEBATE" TYPESAFE_API_KEY="" E3D_MCP_PRINCIPAL="" E3D_MCP_AUTH_CACHE_SEC=1 E3D_MCP_TIMEOUT_SEC=60 \
+  : > "$TMP/$name.port"; mkdir -p "$TMP/t-$name"
+  env TMPDIR="$TMP/t-$name" E3D_MCP_AUTH_URL="$URL" E3D_MCP_AUTH_SERVICE_TOKEN="$SVC" E3D_MCP_DEBATE_BIN="$DEBATE" TYPESAFE_API_KEY="" E3D_MCP_PRINCIPAL="" E3D_MCP_AUTH_CACHE_SEC=1 E3D_MCP_TIMEOUT_SEC=60 \
     E3D_MCP_AUTH_HEALTH_SEC=1 E3D_MCP_RATE_PER_MIN=100000 E3D_MCP_PRICING=per_token E3D_MCP_CUSTOMER_LIMITS='rounds=2,max_words=300,providers=3' \
     E3D_MCP_STATE_DIR="$TMP/state-$name" E3D_MCP_PORT_FILE="$TMP/$name.port" E3D_MCP_HTTP_TOOLS="$OPTOOLS" "${vendor_env[@]}" "$@" "$SERVER" --http --port 0 2>> "$TMP/$name.log" &
   PIDS+=("$!")
@@ -93,7 +94,18 @@ echo "ok - the switch: junk, no hosted read tools or no skill seats refuse to st
 # ---------------------------------------------------------------- the surface
 start_server off E3D_MCP_SKILLS_HOSTED=1 $RUN
 SOFF="$(sid_of off)"; I_OFF="$(cat "$TMP/init.body")"; L_OFF="$(list off "$SOFF")"
+# what an earlier process can have left in the temporary directory: old skills work (swept), a young one and another debate's (kept)
+T="$TMP/t-on"; mkdir -p "$T"
+for d in e3d-debate.OldSk1 e3d-debate.Young1 e3d-debate.Plain1 e3d-mcp-OldRn1; do mkdir -m 700 "$T/$d"; echo old > "$T/$d/question"; done
+for d in e3d-debate.OldSk1 e3d-debate.Young1; do echo '{}' > "$T/$d/skills.json"; mkdir "$T/$d/lens"; echo 'SEATMARK-OLD' > "$T/$d/lens/lens-x.txt"; done
+mkdir "$T/e3d-mcp-OldRn1/skills-tmp"; echo 'SEATMARK-OLD' > "$T/e3d-mcp-OldRn1/skills-tmp/prompt"
+node -e 'const fs=require("fs"); const t=(Date.now()-7*3600*1000)/1000; for (const d of process.argv.slice(1)) fs.utimesSync(d, t, t)' "$T/e3d-debate.OldSk1" "$T/e3d-debate.Plain1" "$T/e3d-mcp-OldRn1"
 start_server on $ON E3D_MCP_CASE=1
+[[ ! -e "$T/e3d-debate.OldSk1" && ! -e "$T/e3d-mcp-OldRn1/skills-tmp" ]] || fail "stale skills work directories are swept at start"
+[[ -f "$T/e3d-debate.Young1/lens/lens-x.txt" && -f "$T/e3d-debate.Plain1/question" && -f "$T/e3d-mcp-OldRn1/question" ]] || fail "a young directory, a debate without skills and the run directory itself are kept"
+assert_contains "$(cat "$TMP/on.log")" "swept 2 stale skills work directories"
+rm -rf "$T/e3d-debate.Young1"
+echo "ok - the sweep at start: old skills work directories only"
 S="$(sid_of on)"; I_ON="$(cat "$TMP/init.body")"; L_ON="$(list on "$S")"
 start_server onplain $ON
 SP="$(sid_of onplain)"; L_ONP="$(list onplain "$SP")"
@@ -137,31 +149,59 @@ for f in "--builtin-only --hosted-skills " "--seat-skill skill.$P.lens-a@1.0.0#s
 assert_eq "$(prompts_with SEATMARK-ALPHA)/$(prompts_with SEATMARK-BETA)" "2/2" "each skill reaches its own seat, once per round"
 assert_eq "$(jq -c 'select(.body.messages[0].content | contains("SEATMARK-ALPHA")) | .body.model' "$VREQ" | sort -u)" '"claude-test"' "lens-a ran on the provider it was named for"
 hs="$(sed -E 's/.*--hosted-skills ([^ ]+).*/\1/' <<< "$line")"; [[ ! -e "$hs" ]] || fail "the skills file is gone after the run"
+read -r htmp hcount < "$HELD"
+[[ "$htmp" == "$T"/e3d-mcp-*/skills-tmp && "$hcount" -gt 0 ]] || fail "the engine's temporary files (which do hold the text) are inside the run directory: $htmp $hcount"
+no_text_left() { local f; f="$(grep -rl SEATMARK "$T" "$TMP/state-on" 2>/dev/null || true)"; assert_eq "$f" "" "skill text left on disk"; }
+no_text_left
 assert_eq "$(ledger | jq -r --arg id "$QID" '.reservations[] | select(.request_id == $id) | .state')" "settled" "held under the quote's id and settled"
 n0="$(n_res)"
 R2="$(tool on "$S" e3d_debate "$RUNARGS")"
 assert_eq "$(jq -c '.result.structuredContent | [.replayed, .user_skills]' <<< "$R2")" "[true,$SEATS]" "the replay names them too"
 assert_eq "$(n_debates)/$(n_res)" "1/$n0" "a replay runs and reserves nothing"
-r="$(tool on "$S" e3d_debate "$(ask "$US" | jq -c --arg k "key-us-$(openssl rand -hex 6)" '. + {idempotency_key:$k}')")"
-assert_eq "$(jq -r '.result.isError // false' <<< "$r")/$(n_debates)" "false/2" "a key without a quote_id: this server quotes, then runs"
-echo "ok - quote, run and replay: priced, pinned, each skill on its own seat of the real engine, settled, replayed free"
+nq="$(n_agent quote)"
+r="$(tool on "$S" e3d_debate "$(ask "$US" | jq -c '. + {idempotency_key:"key-no-quote-1"}')")"
+assert_eq "$(jq -c '.result.structuredContent.error | [.code, .retryable]' <<< "$r")/$(n_agent quote)" "[\"quote_required\",false]/$nq" "a key without a quote_id: refused before billing"
+# the paid result survives its skill: billing resolves nothing before the key
+curl -fsS -X POST -H "authorization: Bearer $SVC" -d '{"name":"lens-b"}' "$URL/_stub/skill-defs-delete" > /dev/null
+r="$(tool on "$S" e3d_quote "$(ask "$US")")"; assert_eq "$(code "$r")" "skill_not_found" "lens-b is deleted"
+r="$(tool on "$S" e3d_debate "$RUNARGS")"
+assert_eq "$(jq -c '.result.structuredContent | [.replayed, .user_skills]' <<< "$r")/$(n_debates)" "[true,$SEATS]/1" "a finished run replays after its skill was deleted"
+# a run that dies leaves no text either
+FAILQ='{"user_skills":[{"skill":"lens-a","provider":"anthropic-api"}]}'
+r="$(tool on "$S" e3d_quote "$(ask "$FAILQ")")"; qid="$(jq -r .result.structuredContent.quote_id <<< "$r")"
+cp "$DEBATE" "$DEBATE.ok"; sed 's/^exit \$rc$/exit 3/' "$DEBATE.ok" > "$DEBATE"
+r="$(tool on "$S" e3d_debate "$(ask "$FAILQ" | jq -c --arg id "$qid" '. + {idempotency_key:"key-fails-0001",quote_id:$id}')")"; assert_eq "$(code "$r")" "debate_failed"
+cp "$DEBATE.ok" "$DEBATE"
+no_text_left
+echo "ok - quote, run and replay: priced, pinned, each skill on its own seat of the real engine, settled, replayed free (also after a delete), no skill text left on disk"
 
 # ---------------------------------------------------------------- refusals: nothing is held
 n0="$(n_res)"; nd="$(n_debates)"
+US="$FAILQ"   # lens-b is gone
 q="$(tool on "$S" e3d_quote "$(ask "$US")")"; qid="$(jq -r .result.structuredContent.quote_id <<< "$q")"
 r="$(tool on "$S" e3d_debate "$(ask '{}' | jq -c --arg id "$qid" '. + {idempotency_key:"key-mismatch-1",quote_id:$id}')")"
 assert_eq "$(jq -c '.result.structuredContent.error | [.code, .mismatch]' <<< "$r")" '["quote_mismatch",["skills"]]'
 r="$(tool on "$S" e3d_quote "$(ask '{"user_skills":[{"skill":"nope","provider":"openai-api"}]}')")"; assert_eq "$(code "$r")" "skill_not_found"
-r="$(tool on "$S" e3d_debate "$(ask '{"user_skills":[{"skill":"sneaky","provider":"openai-api"}],"idempotency_key":"key-sneaky-01"}')")"; assert_eq "$(code "$r")" "skills_unavailable" "a definition this server's intake refuses"
+SN='{"user_skills":[{"skill":"sneaky","provider":"openai-api"}]}'
+refused() { assert_eq "$(jq -c '.result.structuredContent.error | [.code, .reason, .retryable, has("retry_after_seconds")]' <<< "$1")" "[\"invalid_skill_attachments\",\"$2\",false,false]" "$3"; }
+qid="$(jq -r .result.structuredContent.quote_id <<< "$(tool on "$S" e3d_quote "$(ask "$SN")")")"
+r="$(tool on "$S" e3d_debate "$(ask "$SN" | jq -c --arg id "$qid" '. + {idempotency_key:"key-sneaky-01",quote_id:$id}')")"; refused "$r" definition_refused "a definition this server's intake refuses"
 inject '{"route":"quote","status":400,"error":{"code":"invalid_skill_attachments","message":"m","retryable":false,"remediation":"r","reason":"deprecated"}}'
 r="$(tool on "$S" e3d_quote "$(ask "$US")")"; assert_eq "$(code "$r")/$(reason "$r")" "invalid_skill_attachments/deprecated" "billing's reason is passed on"
 start_stub old STUB_AGENT_USER_SKILLS=ignore
 start_server old $ON; SO="$(sid_of old)"
-r="$(tool old "$SO" e3d_quote "$(ask "$US")")"; assert_eq "$(code "$r")" "skills_unavailable" "a billing that ignores the field: no quote"
-r="$(tool old "$SO" e3d_debate "$(ask "$US" | jq -c '. + {idempotency_key:"key-old-000001"}')")"; assert_eq "$(code "$r")" "skills_unavailable"
+r="$(tool old "$SO" e3d_quote "$(ask "$US")")"; refused "$r" not_confirmed "a billing that ignores the field: no quote"
 qid="$(jq -r .result.structuredContent.quote_id <<< "$(tool old "$SO" e3d_quote "$(ask '{}')")")"
-r="$(tool old "$SO" e3d_debate "$(ask "$US" | jq -c --arg id "$qid" '. + {idempotency_key:"key-old-000002",quote_id:$id}')")"; assert_eq "$(code "$r")" "skills_unavailable" "and begin without the definitions runs nothing"
+r="$(tool old "$SO" e3d_debate "$(ask "$US" | jq -c --arg id "$qid" '. + {idempotency_key:"key-old-000002",quote_id:$id}')")"; refused "$r" not_confirmed "and begin without the definitions runs nothing"
 assert_eq "$(n_res)" "0" "nothing held at the older billing"
+# a plain run stored under a key is never answered as if the skills had run
+qid="$(jq -r .result.structuredContent.quote_id <<< "$(tool old "$SO" e3d_quote "$(ask '{}')")")"
+PLAIN="$(ask '{}' | jq -c --arg id "$qid" '. + {idempotency_key:"key-old-plain1",quote_id:$id}')"
+r="$(tool old "$SO" e3d_debate "$PLAIN")"; assert_eq "$(jq -r '.result.isError // false' <<< "$r")" "false" "a plain run on the older billing"
+r="$(tool old "$SO" e3d_debate "$PLAIN")"; assert_eq "$(jq -r .result.structuredContent.replayed <<< "$r")" "true"
+r="$(tool old "$SO" e3d_debate "$(jq -c --argjson u "$US" '. + $u' <<< "$PLAIN")")"
+assert_eq "$(jq -c '.result.structuredContent.error | [.code, .retryable]' <<< "$r")" '["idempotency_conflict",false]' "the older billing replays the plain run: refused"
+nd=$((nd + 1))
 URL="$(cat "$TMP/main.url")"
 assert_eq "$(n_res)/$(n_debates)" "$n0/$nd" "no refusal held or ran anything"
 echo "ok - refusals: other skills than the quote, unknown skill, refused definition, billing's reason, an older billing; nothing held, nothing run"
