@@ -428,6 +428,7 @@ function agentFor(outcome, result, truncated, quoteCredits, charged) {
   return { schema_version: 1, cost: { quote_credits: quoteCredits, charged_credits: charged }, dissent_items: items, recommended_next_step: next, notice: AGENT_NOTICE };
 }
 const KEY_LIMITS = { cap_per_run_credits: null, cap_daily_credits: 2000, cap_daily_remaining_credits: 1688, cap_total_credits: null, cap_total_remaining_credits: null, service_max_per_run_credits: QUOTE_MAX_CREDITS };
+const SKILL_DEFS = env.STUB_AGENT_SKILL_DEFS ? JSON.parse(readFileSync(env.STUB_AGENT_SKILL_DEFS, 'utf8')) : null;
 async function agentRoute(req, res, raw, route) {
   if (req.method !== 'POST') return send(res, 405, { error: 'method_not_allowed' });
   if (!authorized(req)) { const e = agentErr('unauthorized'); return send(res, e.status, e.body); }
@@ -442,6 +443,18 @@ async function agentRoute(req, res, raw, route) {
   }
   let b; try { b = JSON.parse(raw || ''); } catch { const e = agentErr('invalid_request'); return send(res, e.status, e.body); }
   const bad = (code, extra, retry) => { const e = agentErr(code, extra, retry); return send(res, e.status, e.body); };
+  // user_skills (M4): STUB_AGENT_USER_SKILLS=1 with STUB_AGENT_SKILL_DEFS=<file of { principal, skills: [definition] }>, the skills of every account of this stub; =ignore is an older billing.
+  let seats = null;
+  if (obj(b) && b.user_skills !== undefined && env.STUB_AGENT_USER_SKILLS !== 'ignore') {
+    if (env.STUB_AGENT_USER_SKILLS !== '1' || !SKILL_DEFS || !Array.isArray(b.user_skills)) return bad('invalid_request', { message: 'invalid user_skills' });
+    seats = [];
+    for (const x of b.user_skills) {
+      const d = SKILL_DEFS.skills.find((y) => (y.id === x.skill || y.id.split('.').pop() === x.skill) && (x.version === undefined || y.version === x.version));
+      if (!d) return bad('skill_not_found');
+      seats.push({ pin: { id: d.id, name: d.id.split('.').pop(), version: d.version, provider: x.provider }, definition: d });
+    }
+  }
+  const seatPins = seats && JSON.stringify(seats.map((x) => x.pin));
   const shapeOk = obj(b) && re.principal.test(b.principal ?? '') && Array.isArray(b.providers) && b.providers.length >= 1 && b.providers.length <= 16 && b.providers.every((p) => re.word64.test(p ?? ''))
     && n(b.rounds, 10, 1) && n(b.max_words, 10000, 1) && /^[0-9a-f]{64}$/.test(b.question_sha256 ?? '');
   if (!shapeOk) return bad('invalid_request');
@@ -461,17 +474,18 @@ async function agentRoute(req, res, raw, route) {
       const e = Object.fromEntries(Object.entries(b.searches).filter(([p, k]) => b.providers.includes(p) && SEARCH_PROVIDERS.includes(p) && n(k, 100, 1)).map(([p, k]) => [p, Math.min(k, 2)]));
       if (Object.keys(e).length) effective = e;
     }
-    const credits = creditsOff + (effective ? Object.keys(effective).length * b.rounds * 5 : 0) + (experts ? 1 : 0);
+    const credits = creditsOff + (effective ? Object.keys(effective).length * b.rounds * 5 : 0) + (experts ? 1 : 0) + (seats ? 2 : 0);
     if (credits > QUOTE_MAX_CREDITS) return bad('quote_exceeds_limit', { credits, per_debate_limit_credits: QUOTE_MAX_CREDITS });
     const id = randomUUID();
     const search = effective ? { enabled: true, max_searches: effective, cite_bytes: int(env.STUB_SEARCH_CITE_BYTES, 1000), search_credits_max: credits - creditsOff, credits_off: creditsOff } : { enabled: false, max_searches: {}, cite_bytes: 0, search_credits_max: 0, credits_off: credits };
     const expires = Date.now() + int(env.STUB_AGENT_QUOTE_TTL_MS, 600000);
     const answer = { ok: true, credits, rate_version: 'stub.1', max_credits: QUOTE_MAX_CREDITS };
     quotes.set(id, { key: id, answer, search: effective, asked: null, version: '2', basis: { providers: [...b.providers], rounds: b.rounds, max_words: b.max_words, question_sha256: b.question_sha256, ...(b.case_mode === true ? { case_mode: true } : {}) }, calls: b.providers.length * b.rounds + 1, reservation_id: null,
-      agent: { principal: b.principal, expires, key: null, searchOn: !!effective, experts } });
+      agent: { principal: b.principal, expires, key: null, searchOn: !!effective, experts, seatPins } });
     order.push(['quote', id]);
     return send(res, 200, { ok: true, quote: { quote_id: id, max_credits: credits, expires_at: new Date(expires).toISOString(), ttl_seconds: 600, schema_version: 1, question_sha256: b.question_sha256, panel: b.providers, rounds: b.rounds, max_words: b.max_words, search, rate_version: 'stub.1',
       ...(experts ? { experts: { ids: experts.map((e) => e.id), credits_without: credits - 1 }, lens_bytes: EXPERT_LENS_BYTES } : {}),
+      ...(seats ? { user_skills: { seats: seats.map((x) => x.pin), credits_without: credits - 2 } } : {}),
       ...(env.STUB_AGENT_QUOTE_LIMITS === '1' ? { max_tokens: Object.fromEntries(b.providers.map((p) => [p, RATE_LIMITS[p].maxTokens])), answer_bytes: Object.fromEntries(b.providers.map((p) => [p, RATE_LIMITS[p].answerBytes])) } : {}) }, key_limits: KEY_LIMITS });
   }
   // begin
@@ -483,7 +497,7 @@ async function agentRoute(req, res, raw, route) {
     if (!validExperts(b.experts) || b.experts.length > b.providers.length) return bad('invalid_experts', { reason: 'type' });
     experts = b.experts.map((e) => ({ id: e.id, hash: e.hash }));
   }
-  const hash = hex(canon([b.principal, b.question_sha256, b.providers, b.rounds, b.max_words, searchOn, ...(experts ? [experts.map((e) => [e.id, e.hash])] : [])]));
+  const hash = hex(canon([b.principal, b.question_sha256, b.providers, b.rounds, b.max_words, searchOn, ...(experts ? [experts.map((e) => [e.id, e.hash])] : []), ...(seats ? [['userSkills', b.user_skills]] : [])]));
   const id = hex(`${b.principal}\0${b.idempotency_key}`);
   const claimQuote = () => {
     if (b.quote_id === undefined) return { err: ['quote_required'] };
@@ -496,6 +510,7 @@ async function agentRoute(req, res, raw, route) {
     if (q.basis.rounds !== b.rounds || q.basis.max_words !== b.max_words) mismatch.push('length');
     if (q.agent.searchOn !== searchOn) mismatch.push('search');
     if (AGENT_EXPERTS === '1' && expertPairs(q.agent.experts) !== expertPairs(experts)) mismatch.push('experts');
+    if (env.STUB_AGENT_USER_SKILLS === '1' && (q.agent.seatPins ?? null) !== seatPins) mismatch.push('skills');
     if (mismatch.length) return { err: ['quote_mismatch', { mismatch }] };
     if (q.agent.key && q.agent.key !== id) return { err: ['quote_used'] };
     return { q };
@@ -505,9 +520,10 @@ async function agentRoute(req, res, raw, route) {
     if (c.err) return bad(...c.err);
     c.q.agent.key = id;
     c.q.agent.expires = Math.max(c.q.agent.expires, Date.now() + 120000);
-    agentRuns.set(id, { hash, quoteId: b.quote_id, state: 'claimed', leaseUntil: Date.now() + 60000, v: (row?.v ?? 0) + 1, experts });
+    agentRuns.set(id, { hash, quoteId: b.quote_id, state: 'claimed', leaseUntil: Date.now() + 60000, v: (row?.v ?? 0) + 1, experts, seatPins });
     return send(res, 200, { ok: true, status: 'new', request_id: b.quote_id, idempotency: { window_hours: 24 }, key_limits: KEY_LIMITS,
-      ...(experts ? { experts: { ids: experts.map((e) => e.id) }, lens_bytes: EXPERT_LENS_BYTES } : {}) });
+      ...(experts ? { experts: { ids: experts.map((e) => e.id) }, lens_bytes: EXPERT_LENS_BYTES } : {}),
+      ...(seats ? { user_skills: { seats: seats.map((x) => x.pin), skill_bytes: 4096, principal: SKILL_DEFS.principal, attachments: seats.map((x) => ({ hook: 'seat', target: x.pin.provider, definition: x.definition })) } } : {}) });
   };
   const row = agentRuns.get(id);
   if (!row) return claim(null);
@@ -518,7 +534,7 @@ async function agentRoute(req, res, raw, route) {
     const q = quotes.get(row.quoteId);
     const outcome = d?.outcome ?? row.outcome ?? 'error';
     const agent = agentFor(outcome, d?.result ?? null, d?.truncated ?? false, q ? q.answer.credits : null, r?.settlement?.charge ?? 0);
-    return send(res, 200, { ok: true, status: 'replayed', debate_id: d?.debate_id ?? row.debate_id ?? null, outcome, agent, ...(row.experts ? { experts: { ids: row.experts.map((e) => e.id) } } : {}),
+    return send(res, 200, { ok: true, status: 'replayed', debate_id: d?.debate_id ?? row.debate_id ?? null, outcome, agent, ...(row.experts ? { experts: { ids: row.experts.map((e) => e.id) } } : {}), ...(row.seatPins ? { user_skills: { seats: JSON.parse(row.seatPins) } } : {}),
       ...(d ? { debate: { debate_id: d.debate_id, status: d.status, outcome: d.outcome, question: d.question, providers: d.providers, rounds: d.rounds, result: d.result, usage: d.usage, credits_charged: d.credits_charged, created_at: d.created_at, finished_at: d.finished_at, truncated: d.truncated } } : {}) });
   }
   if (r && r.state === 'held') return bad('in_progress', {}, 5);
