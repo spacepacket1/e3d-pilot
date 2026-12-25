@@ -551,13 +551,22 @@ async function agentChatRoute(req, res, raw, route) {
   chatBodies.push(b);
   if (!obj(b) || !re.principal.test(b.principal ?? '') || typeof b.message !== 'string' || !b.message.trim() || typeof b.model !== 'string' || !re.word64.test(b.model)) return bad('invalid_request');
   if (b.model !== 'anthropic-api' && b.model !== 'openai-api') return bad('model_unavailable');
-  const hash = createHash('sha256').update(JSON.stringify([b.principal, b.message, b.model, b.chat_id ?? null, b.web_search === true, b.skills ?? null])).digest('hex');
+  const hash = createHash('sha256').update(JSON.stringify([b.principal, b.message, b.model, b.chat_id ?? null, b.web_search === true, b.skills ?? null, ...(b.user_skill !== undefined ? [b.user_skill] : [])])).digest('hex');
   if (b.chat_id !== undefined && chatsOwned.get(b.chat_id)?.principal !== b.principal) return bad('chat_not_found');
+  // STUB_AGENT_USER_SKILLS=1: billing with PILOT_SKILLS_CHAT on resolves user_skill in the principal's own SKILLS; =ignore: a billing that prices without saying so (the engine must refuse);
+  // unset: an older billing, where the field is unknown.
+  let pinned = null;
+  if (b.user_skill !== undefined && env.STUB_AGENT_USER_SKILLS !== 'ignore') {
+    if (env.STUB_AGENT_USER_SKILLS !== '1') return bad('invalid_request', { message: 'invalid user_skill' });
+    const k = (SKILLS[b.principal] ?? []).find((x) => x.name === b.user_skill.skill || x.id === b.user_skill.skill);
+    if (!k || (b.user_skill.version !== undefined && b.user_skill.version !== '1.0.0')) return bad('skill_not_found', { message: 'not found' });
+    pinned = { id: k.id, name: k.name, version: '1.0.0', credits_without: 2 };
+  }
   if (route === 'chat/quote') {
     const id = `qt_${randomBytes(16).toString('hex')}`;
     chatQuotes.set(id, { principal: b.principal, hash, used: false });
     return send(res, 200, { ok: true, quote: { quote_id: id, max_credits: 3, expires_at: new Date(Date.now() + 600000).toISOString(), model: b.model, chat_id: b.chat_id ?? null, context_dropped: 0,
-      search: b.web_search === true && b.model === 'anthropic-api' ? { enabled: true, max_searches: 2 } : { enabled: false }, notes: [] }, key_limits: KEY_LIMITS });
+      search: b.web_search === true && b.model === 'anthropic-api' ? { enabled: true, max_searches: 2 } : { enabled: false }, ...(pinned ? { user_skill: pinned } : {}), notes: [] }, key_limits: KEY_LIMITS });
   }
   if (typeof b.idempotency_key !== 'string' || !/^[A-Za-z0-9._:-]{8,128}$/.test(b.idempotency_key)) return bad('idempotency_key_invalid');
   const sk = createHash('sha256').update(`${b.principal}\0${b.idempotency_key}`).digest('hex');

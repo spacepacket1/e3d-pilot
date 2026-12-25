@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Hosted-only capabilities, each off by default. Nothing changes for the local package.
+
+- `e3d_chat_quote` and `e3d_chat` can take `user_skill`: one of the person's own saved skills for one message (`E3D_MCP_SKILLS_CHAT_HOSTED=1`, with `E3D_MCP_SKILLS_HOSTED=1` and `E3D_MCP_CHAT_TOOL=1`). Billing prices, pins and runs it. New error code `invalid_user_skill`.
+
 ## 0.3.1
 
 Hardening and one hosted-only capability. Nothing changes for the local package: with no new switch set, behaviour is the same as 0.3.0.

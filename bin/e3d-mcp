@@ -57,7 +57,8 @@ import { validatePricingConfig, createPricingClient, limitsForPlan, pricedError,
 import { loadExperts } from '../lib/debate/specialists.mjs';
 import { lensBlock } from '../lib/debate/specialists-plan.mjs';
 import { galleryFrom, createGalleryRead, GALLERY_INSTRUCTION } from '../lib/mcp/gallery-read.js';
-import { chatToolFrom, chatQuoteTool, chatTool, createChatHandlers, CHAT_INSTRUCTION } from '../lib/mcp/agent-chat.js';
+import { userSkillsHostedFrom, CHAT_USER_SKILL_INSTRUCTION } from '../lib/mcp/agent-user-skills.js';
+import { chatToolFrom, chatQuoteTool, chatTool, chatQuoteToolUserSkill, chatToolUserSkill, createChatHandlers, CHAT_INSTRUCTION } from '../lib/mcp/agent-chat.js';
 import { decisionsHostedFrom, decisionsListTool, decisionsGetTool, createDecisionsHostedHandlers, DECISIONS_HOSTED_INSTRUCTION, HOSTED_DECISIONS_TOOL_NAMES } from '../lib/mcp/agent-decisions.js';
 import { skillsHostedFrom, hostedListTool, hostedGetTool, createSkillsHostedHandlers, SKILLS_HOSTED_INSTRUCTION, HOSTED_SKILLS_TOOL_NAMES } from '../lib/mcp/agent-skills.js';
 import { skillsWriteHostedFrom, hostedAddTool, hostedVersionTool, createSkillsWriteHandlers, SKILLS_WRITE_INSTRUCTION, HOSTED_SKILLS_WRITE_TOOL_NAMES } from '../lib/mcp/agent-skills-write.js';
@@ -120,6 +121,12 @@ const SKILLS_WRITE_ON = SKILLS_WRITE.on && SKILLS_HOSTED_ON;
 const SKILLS_WRITE_NAMES = new Set(HOSTED_SKILLS_WRITE_TOOL_NAMES);
 // defence in depth: the write tools also need the read pair in the token's tools (billing grants write only together with read)
 const skillsWritePermits = (conn, name) => SKILLS_WRITE_ON && skillsHostedPermits(conn, name) && HOSTED_SKILLS_TOOL_NAMES.every((n) => skillsHostedPermits(conn, n));
+// E3D_MCP_SKILLS_CHAT_HOSTED=1 (cloud docs/skills-mcp-spec.md, phase M3): e3d_chat_quote and e3d_chat take `user_skill`, one of the connection's own account's saved skills, priced, pinned
+// and run by billing (PILOT_SKILLS_MCP and PILOT_SKILLS_CHAT). Only for a connection that may use BOTH hosted read tools; for any other, and with the switch off, the two tools are byte-identical
+// to a server without it and the argument is unknown.
+const USER_SKILLS_HOSTED = userSkillsHostedFrom(process.env, { hostedOn: SKILLS_HOSTED.on, chatOn: CHAT_TOOL.on });
+const ownSkillsPermits = (conn) => HOSTED_SKILLS_TOOL_NAMES.every((n) => skillsHostedPermits(conn, n));
+const userSkillChatPermits = (conn) => USER_SKILLS_HOSTED.chat && CHAT_TOOL_ON && ownSkillsPermits(conn);
 // E3D_MCP_DECISIONS_HOSTED=1 (cloud docs/decisions-mcp-spec.md): the hosted e3d_list_decisions and e3d_get_decision, free read-only access to the connection's own account's saved decisions through
 // billing's PILOT_DECISIONS_MCP routes. Offered exactly like the hosted skills read tools: only when introspect SENT a `tools` list naming the tool AND E3D_MCP_HTTP_TOOLS lists it. Off: nothing
 // below exists and tools/list and initialize are byte-identical to a server without it. No write, delete, share or search tool.
@@ -1432,7 +1439,7 @@ async function handle(msg, conn = stdioConn) {
         protocolVersion: SUPPORTED_PROTOCOLS.includes(want) ? want : SUPPORTED_PROTOCOLS[0],
         capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
         serverInfo: SERVER_INFO,
-        instructions: conn.hosted && AGENT_ON ? [AGENT_INSTRUCTIONS, ...(galleryRead ? [GALLERY_INSTRUCTION] : []), ...(expertsRead ? [AGENT_EXPERTS_ON ? EXPERTS_USE_INSTRUCTION : EXPERTS_INSTRUCTION] : []), ...(CHAT_TOOL_ON ? [CHAT_INSTRUCTION] : []), ...(hostedSkillsOffered(conn).length === HOSTED_SKILLS_TOOL_NAMES.length ? [SKILLS_HOSTED_INSTRUCTION] : []), ...(hostedSkillsWriteOffered(conn).length > 0 ? [SKILLS_WRITE_INSTRUCTION] : []), ...(hostedDecisionsOffered(conn).length === HOSTED_DECISIONS_TOOL_NAMES.length ? [DECISIONS_HOSTED_INSTRUCTION] : [])].join('\n\n')
+        instructions: conn.hosted && AGENT_ON ? [AGENT_INSTRUCTIONS, ...(galleryRead ? [GALLERY_INSTRUCTION] : []), ...(expertsRead ? [AGENT_EXPERTS_ON ? EXPERTS_USE_INSTRUCTION : EXPERTS_INSTRUCTION] : []), ...(CHAT_TOOL_ON ? [CHAT_INSTRUCTION] : []), ...(userSkillChatPermits(conn) ? [CHAT_USER_SKILL_INSTRUCTION] : []), ...(hostedSkillsOffered(conn).length === HOSTED_SKILLS_TOOL_NAMES.length ? [SKILLS_HOSTED_INSTRUCTION] : []), ...(hostedSkillsWriteOffered(conn).length > 0 ? [SKILLS_WRITE_INSTRUCTION] : []), ...(hostedDecisionsOffered(conn).length === HOSTED_DECISIONS_TOOL_NAMES.length ? [DECISIONS_HOSTED_INSTRUCTION] : [])].join('\n\n')
           : conn.hosted
           ? 'Use e3d_debate for contestable decisions where independent model perspectives and recorded dissent add value; always report its dissent, and never present a split verdict as settled. It uses a shared usage budget (see e3d_usage); do not use it for simple lookups.'
           : 'Use e3d_debate for contestable decisions where independent model perspectives and recorded dissent add value; always report its dissent. It costs credits; do not use it for simple lookups. The e3d_pilot_* tools run a human-gated pipeline: propose an idea, a human approves it (e3d_pilot_approve tells you how; never approve on your own), e3d_pilot_implement drafts and negotiates a spec and pauses, e3d_pilot_code_plan shows the plan, and only after the user agrees does e3d_pilot_execute write code and open a draft PR. Tools marked FREE spend nothing; tools marked SPENDS MODEL CREDITS do. Merging is never available here.'  + (skillsRead ? ` ${SKILLS_INSTRUCTION}` : '') + (calibrationRead ? ` ${CALIBRATION_INSTRUCTION}` : '') + (calibrationWrite ? ` ${calibrationWrite.instruction}` : ''),
@@ -1453,7 +1460,7 @@ async function handle(msg, conn = stdioConn) {
       // agent mode (hosted, per-token): e3d_debate takes quote_id and idempotency_key, and e3d_quote is offered (to whoever may debate)
       const listed = AGENT_ON && conn.hosted ? gated.flatMap((t) => (t.name === 'e3d_debate' ? [extendDebateTool(t, { experts: AGENT_EXPERTS_ON }), ...(permits(conn, 'e3d_quote') ? [quoteTool(t, { experts: AGENT_EXPERTS_ON })] : [])] : t.name === 'e3d_investigate' ? [hostedInvestigateTool(extendDebateTool(t, { experts: AGENT_EXPERTS_ON }))] : [t])) : gated;
       // e3d_chat_quote and e3d_chat: hosted agent mode with E3D_MCP_CHAT_TOOL=1, to whoever may debate (a key's tool list never names them)
-      const withChat = CHAT_TOOL_ON && conn.hosted ? [...listed, chatQuoteTool, chatTool] : listed;
+      const withChat = CHAT_TOOL_ON && conn.hosted ? [...listed, ...(userSkillChatPermits(conn) ? [chatQuoteToolUserSkill, chatToolUserSkill] : [chatQuoteTool, chatTool])] : listed;
       const withSkills = SKILLS_HOSTED_ON && conn.hosted ? [...withChat, ...[hostedListTool, hostedGetTool].filter((t) => skillsHostedPermits(conn, t.name))] : withChat;
       const withSkillsWrite = SKILLS_WRITE_ON && conn.hosted ? [...withSkills, ...[hostedAddTool, hostedVersionTool].filter((t) => skillsWritePermits(conn, t.name))] : withSkills;
       const withDecisions = DECISIONS_HOSTED_ON && conn.hosted ? [...withSkillsWrite, ...[decisionsListTool, decisionsGetTool].filter((t) => decisionsHostedPermits(conn, t.name))] : withSkillsWrite;
@@ -1469,7 +1476,7 @@ async function handle(msg, conn = stdioConn) {
       if (conn.hosted && PROBED_TOOLS.has(params.name)) log(`thread-probe: tool=${params.name} client=${probeClient(session.clientInfo)} session=${conn.sessionDigest ?? 'none'}`);
       try {
         await session.rootsReady;
-        return reply(await handler(params.arguments ?? {}, progress, { session, rpc: conn.rpc, sampling, principal: conn.principal, hosted: conn.hosted, samplingEnv: (tag) => sampling.env(session, { tag }) }));
+        return reply(await handler(params.arguments ?? {}, progress, { session, rpc: conn.rpc, sampling, principal: conn.principal, hosted: conn.hosted, ...(userSkillChatPermits(conn) ? { userSkillChat: true } : {}), samplingEnv: (tag) => sampling.env(session, { tag }) }));
       } catch (e) {
         return reply(text(`error: ${e.message}`, true));
       }
@@ -1554,6 +1561,10 @@ if (!SKILLS_HOSTED.ok || (SKILLS_HOSTED.on && !AGENT_ON)) {
 }
 if (!SKILLS_WRITE.ok || (SKILLS_WRITE.on && !AGENT_ON)) {
   process.stderr.write(`[e3d-mcp] refusing to start: ${SKILLS_WRITE.ok ? 'E3D_MCP_SKILLS_WRITE_HOSTED=1 needs the agent contract (hosted --http mode with E3D_MCP_AUTH_URL and E3D_MCP_PRICING=per_token, E3D_MCP_AGENT not 0)' : SKILLS_WRITE.errors.join('; ')}\n`);
+  process.exit(2);
+}
+if (!USER_SKILLS_HOSTED.ok) {
+  process.stderr.write(`[e3d-mcp] refusing to start: ${USER_SKILLS_HOSTED.errors.join('; ')}\n`);
   process.exit(2);
 }
 if (!EXPERTS_AGENT.ok || (EXPERTS_AGENT.on && !AGENT_ON)) {
