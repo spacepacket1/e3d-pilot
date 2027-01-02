@@ -52,6 +52,7 @@ import { startRunServer, validateRunServerConfig, EXPERTS_LIMITS } from '../lib/
 import { createRecapRunner, recapConfigFrom } from '../lib/mcp/recap-runner.js';
 import { createChatRunner, chatConfigFrom, sweepStaleChatDirs, sweepStaleProviderDirs } from '../lib/mcp/chat-runner.js';
 import { normalizeRounds } from '../lib/debate/recap.mjs';
+import { deriveStance } from '../lib/debate/stance.mjs';
 import { CASE_SYNTH_EXTRA_TOKENS } from '../lib/debate/case.mjs';
 import { validatePricingConfig, createPricingClient, limitsForPlan, pricedError, debateEnvFor, readUsageRows, searchCapable, searchCapFromEnv, requestedSearches, expertsRunFrom, skillsRunFrom, chatUserSkillsFrom } from '../lib/mcp/pricing.js';
 import { loadExperts } from '../lib/debate/specialists.mjs';
@@ -849,6 +850,11 @@ async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } 
         if (saved.error) { log(`case: could not store the round: ${saved.error}`); caseOut.unsaved = true; }
       }
     }
+    // Who sides with the verdict (lib/debate/stance.mjs, docs/debate-stance.md): derived from the verdict text and the seats, no extra call. Absent when it cannot be read reliably.
+    const stance = outcome === 'ok' ? deriveStance({
+      consensus: verdict.consensus, dissent: verdict.dissent, rounds: roundsOut, seatsLost: Boolean(seats?.flags?.seats_lost),
+      seats: positions.map((p) => ({ provider: p.provider, model: samplingModels.find((m) => m.provider === p.provider)?.model ?? seatModelMap[p.provider] })),
+    }) : null;
     // The result as the service stores it (only an ok outcome carries one).
     const stored = outcome === 'ok' ? {
       final_answer: verdict.final_answer, consensus: verdict.consensus,
@@ -861,6 +867,7 @@ async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } 
       }),
       web_search: webSearch,
       ...(roundsOut ? { rounds: roundsOut } : {}),
+      ...(stance ? { stance } : {}),
       ...(caseOut ? { case: { status: caseOut.status, questions: caseOut.questions } } : {}),
       // The engine's analysis fields (docs/web-analysis-fields-and-approach-spec.md Part A in e3d-pilot-cloud): additive, absent when the verdict
       // has none, already bounded and sanitised above. `adjusted` stays in the engine (the cloud does not store or show it).
