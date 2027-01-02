@@ -17,7 +17,7 @@
 import { mkdir, mkdtemp, writeFile, readFile, readdir, lstat, rm, stat } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { ROOT, log, text, run, configuredProviders, providerLine, NAME_RE } from '../lib/mcp/util.js';
@@ -1204,23 +1204,29 @@ async function toolListProviders(_args, _progress, ctx) {
   return text(lines.join('\n') || 'no providers found');
 }
 
-async function requireRepo(path) {
-  if (typeof path !== 'string' || !path) throw new Error('`repo` (absolute path to a repo using e3d-pilot) is required');
-  const abs = resolve(path);
+// The legacy ideas and provenance tools use the same repository guard as the pipeline tools (lib/mcp/repos.js), then
+// additionally require an e3d-pilot repository.
+async function requireRepo(path, ctx) {
+  let abs;
+  try { abs = await guard.resolveRepo(path, { hosted: ctx?.hosted === true }); }
+  catch (e) {
+    if (/^repo not found/.test(e.message)) throw new Error(`${path} has no .e3d-pilot directory -- not an e3d-pilot repo`); // the legacy wording for a missing path
+    throw e;
+  }
   try { if (!(await stat(join(abs, '.e3d-pilot'))).isDirectory()) throw 0; }
   catch { throw new Error(`${abs} has no .e3d-pilot directory -- not an e3d-pilot repo`); }
   return abs;
 }
 
-async function toolProvenanceTrace(args) {
-  const repo = await requireRepo(args.repo);
+async function toolProvenanceTrace(args, _progress, ctx) {
+  const repo = await requireRepo(args.repo, ctx);
   if (typeof args.idea_id !== 'string' || !/^idea-[A-Za-z0-9]+$/.test(args.idea_id)) return text('error: idea_id must look like idea-<hex>', true);
   const r = await run(join(ROOT, 'bin/e3d-pilot'), ['provenance', 'trace', '--repo', repo, args.idea_id, '--json']);
   return r.code === 0 ? text(r.out) : text(`error: ${r.err || r.out}`, true);
 }
 
-async function toolIdeasList(args) {
-  const repo = await requireRepo(args.repo);
+async function toolIdeasList(args, _progress, ctx) {
+  const repo = await requireRepo(args.repo, ctx);
   const cli = ['ideas', 'list', '--repo', repo, '--json'];
   if (args.status !== undefined) {
     if (typeof args.status !== 'string' || !NAME_RE.test(args.status)) return text('error: invalid status', true);
@@ -1473,6 +1479,10 @@ const probeClient = (info) => String(info?.name ?? 'unknown').replace(/[^A-Za-z0
 
 // e3d_gallery reads public pages and costs nothing, so while it is switched on every connection may use it, whatever its key's tool list says.
 const permits = (conn, name) => !conn.allowed || conn.allowed.has(name) || ((name === 'e3d_quote' || name === 'e3d_investigate') && conn.allowed.has('e3d_debate')) || (name === 'e3d_gallery' && Boolean(galleryRead)) || ((name === 'e3d_list_experts' || name === 'e3d_get_expert') && Boolean(expertsRead)) || (CHAT_TOOL_NAMES.has(name) && CHAT_TOOL_ON && conn.allowed.has('e3d_debate'));
+// Repository-scoped tools (anything taking a `repo`) run on the server's own disk. A hosted connection is offered them only when the
+// operator has named the allowed repositories in E3D_MCP_REPOS; client-supplied workspace roots never count (docs/hosted-repository-tools.md).
+const repoScoped = (name) => Boolean(TOOLS.find((t) => t.name === name)?.inputSchema?.properties?.repo);
+const repoToolsPermitted = (conn, name) => !conn.hosted || !repoScoped(name) || Boolean((process.env.E3D_MCP_REPOS || '').split(delimiter).filter(Boolean).length);
 const hostedSkillsOffered = (conn) => HOSTED_SKILLS_TOOL_NAMES.filter((n) => skillsHostedPermits(conn, n));
 const hostedDecisionsOffered = (conn) => HOSTED_DECISIONS_TOOL_NAMES.filter((n) => decisionsHostedPermits(conn, n));
 const hostedSkillsWriteOffered = (conn) => HOSTED_SKILLS_WRITE_TOOL_NAMES.filter((n) => skillsWritePermits(conn, n));
@@ -1518,12 +1528,12 @@ async function handle(msg, conn = stdioConn) {
       const withSkills = SKILLS_HOSTED_ON && conn.hosted ? [...withChat, ...[hostedListTool, hostedGetTool].filter((t) => skillsHostedPermits(conn, t.name))] : withChat;
       const withSkillsWrite = SKILLS_WRITE_ON && conn.hosted ? [...withSkills, ...[hostedAddTool, hostedVersionTool].filter((t) => skillsWritePermits(conn, t.name))] : withSkills;
       const withDecisions = DECISIONS_HOSTED_ON && conn.hosted ? [...withSkillsWrite, ...[decisionsListTool, decisionsGetTool].filter((t) => decisionsHostedPermits(conn, t.name))] : withSkillsWrite;
-      return reply({ tools: conn.allowed ? withDecisions.filter((t) => permits(conn, t.name)) : withSkills });
+      return reply({ tools: (conn.allowed ? withDecisions.filter((t) => permits(conn, t.name)) : withSkills).filter((t) => repoToolsPermitted(conn, t.name)) });
     }
     case 'tools/call': {
       const handler = HANDLERS[params?.name];
       // A tool outside this connection's allowlist (or a gated one) is reported exactly like one that does not exist.
-      if (!handler || !permits(conn, params.name) || (params.name === 'e3d_quote' && !(AGENT_ON && conn.hosted)) || (CHAT_TOOL_NAMES.has(params.name) && !(CHAT_TOOL_ON && conn.hosted)) || (conn.hosted && SKILLS_HOSTED_NAMES.has(params.name) && !skillsHostedPermits(conn, params.name)) || (SKILLS_WRITE_NAMES.has(params.name) && !(conn.hosted && skillsWritePermits(conn, params.name))) || (DECISIONS_HOSTED_NAMES.has(params.name) && !(conn.hosted && decisionsHostedPermits(conn, params.name))) || (ASYNC_TOOLS.has(params.name) && !asyncEnabled()) || (params.name === 'e3d_investigate' && !caseEnabled(conn))) return fail(-32602, `unknown tool: ${params?.name}`);
+      if (!handler || !permits(conn, params.name) || !repoToolsPermitted(conn, params.name) || (params.name === 'e3d_quote' && !(AGENT_ON && conn.hosted)) || (CHAT_TOOL_NAMES.has(params.name) && !(CHAT_TOOL_ON && conn.hosted)) || (conn.hosted && SKILLS_HOSTED_NAMES.has(params.name) && !skillsHostedPermits(conn, params.name)) || (SKILLS_WRITE_NAMES.has(params.name) && !(conn.hosted && skillsWritePermits(conn, params.name))) || (DECISIONS_HOSTED_NAMES.has(params.name) && !(conn.hosted && decisionsHostedPermits(conn, params.name))) || (ASYNC_TOOLS.has(params.name) && !asyncEnabled()) || (params.name === 'e3d_investigate' && !caseEnabled(conn))) return fail(-32602, `unknown tool: ${params?.name}`);
       const token = params?._meta?.progressToken;
       const progress = token === undefined || conn.hosted ? undefined : (n, message) =>
         conn.send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: n, message } });
