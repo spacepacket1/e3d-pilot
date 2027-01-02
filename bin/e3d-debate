@@ -1422,6 +1422,12 @@ for ((round = 1; round <= DEBATE_ROUNDS; round++)); do
       set +e
       if (( son == 1 )); then
         run_search_call "$provider" "$round" "$prompt_file" "$out_file" "$work_dir/round${round}-${provider}.stderr"
+        seat_st=$?
+        # hosted runs only (E3D_DEBATE_SITES_PROGRESS=1): the hostnames this seat's finished call cited, one stderr line for the listener (lib/debate/websearch.mjs hosts). No model call, no prompt text.
+        if [[ "${E3D_DEBATE_SITES_PROGRESS:-}" == "1" && ! -f "$work_dir/ws-fallback-r$round-$provider.json" && -f "$work_dir/ws-raw-r$round-$provider.json" ]]; then
+          node "$WS_LIB" hosts "$work_dir/ws-raw-r$round-$provider.json" "$provider" "$round" >&2 2>/dev/null || true
+        fi
+        (exit "$seat_st")
       else
         pt_env "$provider"
         run_with_retry "$provider" "$round" "$out_file" "$work_dir/round${round}-${provider}.stderr" no_search_env ${PT_ENV[@]+"${PT_ENV[@]}"} "$PROVIDERS_DIR/$(adapter_of "$provider")" "$prompt_file"
