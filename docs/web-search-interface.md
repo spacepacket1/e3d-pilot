@@ -165,6 +165,10 @@ No URL is ever fetched server-side. The dashboard must still escape everything a
 in depth, not a replacement for escaping. When search was off (`web_search: false` or the kill switch), output is not
 transformed, exactly as before.
 
+## 7b. Sites while a hosted run goes
+
+With `E3D_MCP_SITES_PROGRESS=1` the run listener's `GET /internal/runs/{debate_id}` progress also carries `sites: [{ provider, hosts }]` (bare hostnames, per seat, as each seat's search call finishes; capability `progress_sites_v1`). See `docs/live-sites-progress.md`.
+
 ## 8. Notices (copy these exactly)
 
 - **The MCP tool descriptions** (`e3d_debate`, `e3d_debate_start`) end with:

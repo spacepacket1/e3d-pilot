@@ -23,6 +23,7 @@ import { createInterface } from 'node:readline';
 import { ROOT, log, text, run, configuredProviders, providerLine, NAME_RE } from '../lib/mcp/util.js';
 import { redact } from '../lib/mcp/redact.js';
 import { parseVerdict, sanitizeVerdict, applySeatLabel } from '../lib/mcp/verdict.js';
+import { createSitesTracker, sitesEnabled } from '../lib/mcp/sites.js';
 import { tierOfDomain, tierCounts } from '../lib/mcp/sourcetier.js';
 import { createCaseStore, checkAnswers, checkExperts, caseTool, renderCase } from '../lib/mcp/case.js';
 import { suggest as suggestPanel } from '../lib/specialists/suggest.mjs';
@@ -52,6 +53,7 @@ import { startRunServer, validateRunServerConfig, EXPERTS_LIMITS } from '../lib/
 import { createRecapRunner, recapConfigFrom } from '../lib/mcp/recap-runner.js';
 import { createChatRunner, chatConfigFrom, sweepStaleChatDirs, sweepStaleProviderDirs } from '../lib/mcp/chat-runner.js';
 import { normalizeRounds } from '../lib/debate/recap.mjs';
+import { deriveStance } from '../lib/debate/stance.mjs';
 import { CASE_SYNTH_EXTRA_TOKENS } from '../lib/debate/case.mjs';
 import { validatePricingConfig, createPricingClient, limitsForPlan, pricedError, debateEnvFor, readUsageRows, searchCapable, searchCapFromEnv, requestedSearches, expertsRunFrom, skillsRunFrom, chatUserSkillsFrom } from '../lib/mcp/pricing.js';
 import { loadExperts } from '../lib/debate/specialists.mjs';
@@ -733,7 +735,7 @@ const SKILLS_TMP = 'skills-tmp'; // the child's TMPDIR in the run directory of a
 // (metering.start) and before any model is invoked. signal (async runs) stops the debate: a cancelled debate is an error
 // without a result. Returns { startFailed } or the outcome, with `stored` holding the result in the shape the service
 // stores (ok outcomes only).
-async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } = {}) {
+async function executeDebate(plan, handle, ctx, { progress, onSites, onStarted, signal } = {}) {
   const { question, providers, rounds, maxWords, synthesizer } = plan;
   // token pricing: the limits this debate must run under (a web run's plan carries them; a connector debate's come with its quote)
   const limits = plan.perToken ?? handle.quote ?? null;
@@ -787,6 +789,8 @@ async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } 
       cliArgs.push('--continue', cs.continueDir, '--answers', join(dir, 'answers.json'));
     } else if (cs) cliArgs.push('--follow-up');
     let step = 0;
+    // progress_sites_v1 (lib/mcp/sites.js): only a run with web search that someone is watching (an onSites listener) and the switch on
+    const sitesTracker = onSites && webSearchRequested && sitesEnabled() ? createSitesTracker() : null;
     const tag = `debate-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
     const usesSampling = providers.some(isSampling) || isSampling(synthesizer);
     const samplingEnv = usesSampling ? await sampling.env(ctx.session, { tag, maxTokens: Math.min(Math.max(maxWords * 3, 300), 4000) }) : {};
@@ -797,8 +801,11 @@ async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } 
     if (sk) await mkdir(join(dir, SKILLS_TMP), { mode: 0o700 });
     const r = await run(debateBin, cliArgs, {
       timeoutMs, signal,
-      env: withSkillsEnv(sk, dir, { ...process.env, ...samplingEnv, ...debateEnvFor(limits), ...(ex ? { E3D_SPECIALISTS: '1' } : {}), E3D_DEBATE_TIMEOUT_SEC: String(Math.max(Math.floor(timeoutMs / 1000), 1)) }),
-      onStderr: (s) => { for (const m of s.matchAll(/^=== (.+?) ===$/gm)) progress?.(++step, m[1]); },
+      env: withSkillsEnv(sk, dir, { ...process.env, ...samplingEnv, ...debateEnvFor(limits), ...(ex ? { E3D_SPECIALISTS: '1' } : {}), E3D_DEBATE_TIMEOUT_SEC: String(Math.max(Math.floor(timeoutMs / 1000), 1)), ...(sitesTracker ? { E3D_DEBATE_SITES_PROGRESS: '1' } : { E3D_DEBATE_SITES_PROGRESS: '' }) }),
+      onStderr: (s) => {
+        for (const m of s.matchAll(/^=== (.+?) ===$/gm)) progress?.(++step, m[1]);
+        if (sitesTracker && sitesTracker.feed(s)) onSites?.(sitesTracker.snapshot());
+      },
     });
     lastRun = r;
     // the skill file is not needed once the engine has exited: remove it now, whatever the outcome (the directory goes in the finally below)
@@ -849,6 +856,11 @@ async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } 
         if (saved.error) { log(`case: could not store the round: ${saved.error}`); caseOut.unsaved = true; }
       }
     }
+    // Who sides with the verdict (lib/debate/stance.mjs, docs/debate-stance.md): derived from the verdict text and the seats, no extra call. Absent when it cannot be read reliably.
+    const stance = outcome === 'ok' ? deriveStance({
+      consensus: verdict.consensus, dissent: verdict.dissent, rounds: roundsOut, seatsLost: Boolean(seats?.flags?.seats_lost),
+      seats: positions.map((p) => ({ provider: p.provider, model: samplingModels.find((m) => m.provider === p.provider)?.model ?? seatModelMap[p.provider] })),
+    }) : null;
     // The result as the service stores it (only an ok outcome carries one).
     const stored = outcome === 'ok' ? {
       final_answer: verdict.final_answer, consensus: verdict.consensus,
@@ -861,6 +873,7 @@ async function executeDebate(plan, handle, ctx, { progress, onStarted, signal } 
       }),
       web_search: webSearch,
       ...(roundsOut ? { rounds: roundsOut } : {}),
+      ...(stance ? { stance } : {}),
       ...(caseOut ? { case: { status: caseOut.status, questions: caseOut.questions } } : {}),
       // The engine's analysis fields (docs/web-analysis-fields-and-approach-spec.md Part A in e3d-pilot-cloud): additive, absent when the verdict
       // has none, already bounded and sanitised above. `adjusted` stays in the engine (the cloud does not store or show it).
@@ -1653,9 +1666,9 @@ if (RUN_SERVER.enabled && !HTTP_MODE) {
 }
 
 // The async runner's executor: a hosted run never has sampling (no client to call back), so the plan is run as is.
-async function runAsyncDebate({ plan, handle, principal, onStarted, progress, signal }) {
+async function runAsyncDebate({ plan, handle, principal, onStarted, progress, onSites, signal }) {
   const ctx = { session: { clientInfo: null, capabilities: {}, rootsReady: null }, principal };
-  const x = await executeDebate(plan, handle, ctx, { progress, onStarted, signal });
+  const x = await executeDebate(plan, handle, ctx, { progress, onSites, onStarted, signal });
   if (x.startFailed) return { startFailed: true };
   return { outcome: x.outcome, result: x.stored, transcript: x.transcript || null,
     usage: { calls: x.spent.calls, est_input_tokens: x.spent.inTokens, est_output_tokens: x.spent.outTokens, searches: x.webSearch?.searches_used ?? 0 }, billing: x.billing };

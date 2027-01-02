@@ -129,6 +129,7 @@ wait_run "$D1" "$RT1" done
 g="$(js "$(rcall GET "$D1" "$RT1")")"
 assert_contains "$(jq -r .run.result.final_answer <<< "$g")" "ACONTENT-$MARK"; assert_eq "$(jq -r .run.result.consensus <<< "$g")" "split"
 assert_eq "$(jq -c '.run.result.rounds | [.roundsRan, .providers, (.rounds | length)]' <<< "$g")" '[1,["claude","codex"],2]' "E3D_MCP_RESULT_ROUNDS=1: the finished run carries the rebuilt rounds"
+assert_eq "$(jq -c '.run.result.stance' <<< "$g")" '{"version":1,"with":["claude"],"differs":["codex"],"basis":"dissent"}' "the finished run carries who sides with the verdict (derived from the dissent, no extra call)"
 assert_eq "$(jq -r '.run | has("transcript")' <<< "$g")" "false"
 assert_eq "$(ledger | jq -r --arg d "$D1" '[.effects[] | select(.debate_id == $d)] | map([.stored, (.charged > 0)]) | tostring')" "[[true,true]]" "one finalize, stored and charged"
 assert_eq "$(ledger | jq -r --arg d "$D1" '.debates[] | select(.debate_id == $d) | [.principal, .status, .has_result] | join(",")')" "acct_web,done,true"
