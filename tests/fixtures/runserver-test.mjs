@@ -382,6 +382,40 @@ let mainT;
   ok('an identical retry after a vendor went down is 200 existing (never planned again); only a new run is planned and refused');
 }
 
+// ---- progress_sites_v1: advertised only with E3D_MCP_SITES_PROGRESS=1; a run's progress carries the hostnames reported so far ----
+{
+  const health = async (t) => (await t.post({})).body.capabilities ?? [];
+  const off = await setup('sites-off');
+  assert.ok(!(await health(off)).includes('progress_sites_v1'), 'not advertised by default');
+  process.env.E3D_MCP_SITES_PROGRESS = '1';
+  try {
+    const gate = { open: false, release: null };
+    const svcS = fakeService();
+    const refS = {};
+    const executor = { execute: async ({ handle, onStarted, progress, onSites }) => {
+      await refS.m.start(handle); await onStarted();
+      progress(1, 'Round 1');
+      onSites([{ provider: 'anthropic-api', hosts: ['reuters.com', 'sec.gov'] }]);
+      progress(2, 'Round 2'); // a later step must not drop the sites
+      await new Promise((resolve) => { gate.release = resolve; });
+      const c = await refS.m.commit(handle, { calls: 3, inTokens: 300, outTokens: 100 }, { outcome: 'ok', duration_ms: 5, models: [], result: RESULT, transcript: TRANSCRIPT, finished_at: Date.now() });
+      return { outcome: 'ok', result: RESULT, transcript: TRANSCRIPT, usage: { calls: 3, est_input_tokens: 300, est_output_tokens: 100 }, billing: c.billing };
+    } };
+    const t = await setup('sites-on', { svc: svcS, executor });
+    refS.m = t.metering;
+    assert.ok((await health(t)).includes('progress_sites_v1'), 'advertised with the switch');
+    const { reservation_id, debate_id } = ids(); svcS.reserve(reservation_id, 'acct_web');
+    const a = await t.post({ reservation_id, debate_id, question: Q });
+    assert.equal(a.status, 202);
+    assert.ok(await until(async () => (await t.get(debate_id, a.body.run_token)).body.run.progress?.sites));
+    const g = (await t.get(debate_id, a.body.run_token)).body.run;
+    assert.deepEqual(g.progress, { step: 2, message: 'Round 2', sites: [{ provider: 'anthropic-api', hosts: ['reuters.com', 'sec.gov'] }] });
+    gate.release();
+    assert.ok(await t.done(debate_id));
+    ok('progress_sites_v1: off by default; advertised with the switch; a running run returns progress.sites and later steps keep it');
+  } finally { delete process.env.E3D_MCP_SITES_PROGRESS; }
+}
+
 // ---- privacy: no question, answer, transcript, service token or run token in any log line ----
 {
   assert.ok(logs.length > 20);
