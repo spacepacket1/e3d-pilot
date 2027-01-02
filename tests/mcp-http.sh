@@ -186,7 +186,7 @@ r="$(call B "$ALICE" "$SB" '{"jsonrpc":"2.0","id":2,"method":"ping"}')"; assert_
 r="$(http B -X POST "${J[@]}" -H "$(auth "$BOB")" -d "$INIT")"; assert_eq "$(status "$r")" "200" "bob has his own window"
 
 # ---------------- server C: opt in to every tool; loopback without tokens; hosted budget defaults ----------------
-start C E3D_MCP_HTTP_TOOLS='*'
+start C E3D_MCP_HTTP_TOOLS='*' E3D_MCP_REPOS="$TMP"  # repository tools are offered to a hosted connection only when the operator names repositories
 SC="$(session C -)"
 r="$(call C - "$SC" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')"
 assert_eq "$(jq -r '.result.tools | length' <<< "$(body "$r")")" "17" "E3D_MCP_HTTP_TOOLS=* exposes everything"
